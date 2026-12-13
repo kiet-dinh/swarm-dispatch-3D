@@ -50,6 +50,8 @@ import {
   WorldLayers3D,
 } from './worldLayers';
 import type { WorldLayersSnapshot } from './worldLayers';
+import { applyMinimapJump, hitTestMinimap } from './hudAndLabels';
+import { BillboardLabelLayer3D, HudOverlay2D } from './hudOverlay';
 import {
   CAMERA_FOV_DEG,
   DisposalTracker,
@@ -76,6 +78,7 @@ export interface Map3DOptions {
   onResize: (w: number, h: number) => void;
   onZoomChange: (zoom: number, isFit: boolean) => void;
   onSimReset: () => void;
+  onMinimapJump?: () => void;
   onFallback: (reason: string) => void;
 }
 
@@ -361,6 +364,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     onResize,
     onZoomChange,
     onSimReset,
+    onMinimapJump,
     onFallback,
   } = options;
   const sim0 = simRef.current!;
@@ -392,6 +396,12 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   let palette: Palette = readPalette(container);
   const bgColor = new Color(palette.bg);
   scene.background = bgColor;
+
+  const hudOverlay = new HudOverlay2D(container);
+  tracker.add(() => hudOverlay.dispose());
+
+  const billboardLabels = new BillboardLabelLayer3D(scene);
+  tracker.add(() => billboardLabels.dispose());
 
   const camera = new PerspectiveCamera(CAMERA_FOV_DEG, 1, 0.5, 600);
   const controls = new OrbitControls(camera, dom);
@@ -1094,13 +1104,6 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     cameraDirty = true;
   };
 
-  const approxCellPx = (s: Sim): number => {
-    const pose = getCurrentPose();
-    const fitDist = fitDistance3d(size.w, size.h, s.grid);
-    const zoom = pose.distance > 0 ? fitDist / pose.distance : 1;
-    return (size.w / s.grid.w) * zoom;
-  };
-
   const reportZoomState = () => {
     const s = simRef.current;
     if (!s) return;
@@ -1150,6 +1153,28 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   dom.addEventListener('contextmenu', onContextMenu);
   tracker.add(() => dom.removeEventListener('contextmenu', onContextMenu));
 
+  // Intercept minimap clicks in capture phase before OrbitControls starts a pan/orbit gesture.
+  const onPointerDownCapture = (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    const s = simRef.current;
+    if (!s) return;
+    const rect = dom.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+    const pose = getCurrentPose();
+    const fitDist = fitDistance3d(size.w, size.h, s.grid);
+    const zoom = pose.distance > 0 ? fitDist / pose.distance : 1;
+    const hit = hitTestMinimap(px, py, size.w, size.h, zoom, s.grid);
+    if (!hit) return;
+    e.stopPropagation();
+    e.preventDefault();
+    applyPose(applyMinimapJump(pose, hit, size.w, size.h, s.grid));
+    reportZoomState();
+    onMinimapJump?.();
+  };
+  dom.addEventListener('pointerdown', onPointerDownCapture, { capture: true });
+  tracker.add(() => dom.removeEventListener('pointerdown', onPointerDownCapture, { capture: true }));
+
   const resize = () => {
     const s = simRef.current;
     if (!s) return;
@@ -1162,6 +1187,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     renderer.setSize(w, h, false);
     dom.style.width = '100%';
     dom.style.height = `${h}px`;
+    hudOverlay.resize(w, h);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
 
@@ -1212,6 +1238,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     clearContextTimer();
     terrainCache.reset();
     worldLayers.reset();
+    billboardLabels.dispose();
     throttle.reset();
     accumulatedDtMs = 0;
     cameraDirty = true;
@@ -1283,6 +1310,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       applyTerrainSnapshot(snap, s.grid.size);
     }
 
+    const currentPose = getCurrentPose();
+    const fitDist = fitDistance3d(size.w, size.h, s.grid);
+    const currentZoom = currentPose.distance > 0 ? fitDist / currentPose.distance : 1;
+    const cellPx = (size.w / s.grid.w) * currentZoom;
+
     const agentSnap = agentMirror.update(s, palette, {
       dtMs: accumulatedDtMs,
       speed,
@@ -1294,18 +1326,23 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       speed,
       running,
       viewFleet: vf,
-      cellPx: approxCellPx(s),
+      cellPx,
     });
     accumulatedDtMs = 0;
     applyAgentSnapshot(agentSnap);
     applyWorldLayersSnapshot(worldSnap);
+    billboardLabels.update(s, palette, vf, cellPx);
 
     renderer.render(scene, camera);
+    hudOverlay.render(s, currentPose, currentZoom, vf, palette, size.w, size.h);
     throttle.markDrawn({ nowMs: now, sim: s, viewFleet: vf, selectedId: selId });
     cameraDirty = false;
   };
 
   // Render the initial frame immediately so switching from 2D never flashes blank.
+  const initialPose = getCurrentPose();
+  const initialZoom = initialPose.distance > 0 ? fitDistance3d(size.w, size.h, sim0.grid) / initialPose.distance : 1;
+  const initialCellPx = (size.w / sim0.grid.w) * initialZoom;
   const initialSnap = terrainCache.update(sim0, palette, viewFleetRef.current);
   if (initialSnap.changed) {
     applyTerrainSnapshot(initialSnap, sim0.grid.size);
@@ -1321,11 +1358,13 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     speed: speedRef.current,
     running: runningRef.current,
     viewFleet: viewFleetRef.current,
-    cellPx: approxCellPx(sim0),
+    cellPx: initialCellPx,
   });
   applyAgentSnapshot(initialAgents);
   applyWorldLayersSnapshot(initialWorld);
+  billboardLabels.update(sim0, palette, viewFleetRef.current, initialCellPx);
   renderer.render(scene, camera);
+  hudOverlay.render(sim0, initialPose, initialZoom, viewFleetRef.current, palette, size.w, size.h);
   throttle.markDrawn({ nowMs: performance.now(), sim: sim0, viewFleet: viewFleetRef.current, selectedId: selectedIdRef.current });
   raf = requestAnimationFrame(frame);
   tracker.add(() => cancelAnimationFrame(raf));
