@@ -74,7 +74,7 @@ interface MirrorEntry {
 }
 
 /** Returns true for fast speeds (64x, Max) that snap Agent poses and throttle redraws. */
-export function isSnappedSpeed(speed: Speed): boolean {
+export function isSnappedSpeed(speed: Speed): speed is 64 | 'max' {
   return speed === 64 || speed === 'max';
 }
 
@@ -128,7 +128,7 @@ export class AgentMirror3D {
     this.entries.clear();
   }
 
-  private syncTick(s: Sim, resetAll: boolean): void {
+  private syncTick(s: Sim, resetAll: boolean, snapPrevToCurr: boolean): void {
     if (resetAll) {
       this.entries.clear();
       this.tickElapsedMs = 0;
@@ -145,9 +145,15 @@ export class AgentMirror3D {
       const yaw = headingToYaw(a.heading);
       const existing = this.entries.get(a.id);
       if (existing) {
-        existing.prevX = existing.currX;
-        existing.prevY = existing.currY;
-        existing.prevYaw = existing.currYaw;
+        if (snapPrevToCurr) {
+          existing.prevX = a.x;
+          existing.prevY = a.y;
+          existing.prevYaw = yaw;
+        } else {
+          existing.prevX = existing.currX;
+          existing.prevY = existing.currY;
+          existing.prevYaw = existing.currYaw;
+        }
         existing.currX = a.x;
         existing.currY = a.y;
         existing.currYaw = yaw;
@@ -176,19 +182,22 @@ export class AgentMirror3D {
 
   update(s: Sim, palette: AgentPalette, options: AgentMirrorUpdateOptions): AgentFrameSnapshot {
     const { dtMs, speed, running, viewFleet } = options;
+    const snapped = isSnappedSpeed(speed);
     const simChanged = s !== this.sim;
     if (simChanged) {
-      this.syncTick(s, true);
+      this.syncTick(s, true, true);
     } else if (s.tick !== this.lastTick) {
-      this.syncTick(s, false);
+      this.syncTick(s, false, snapped);
     }
 
     const active = running && !s.over;
     const safeDtMs = Math.max(0, dtMs);
 
     let alpha = 1;
-    if (speed === 64 || speed === 'max') {
+    if (snapped) {
       alpha = 1;
+      // Keep tickElapsedMs saturated so switching down to 1x-16x before the next tick never rewinds.
+      this.tickElapsedMs = Number.POSITIVE_INFINITY;
       if (active) {
         this.ambientTime += safeDtMs / 1000;
       }
@@ -271,6 +280,19 @@ export class AgentMirror3D {
   }
 }
 
+export interface FrameThrottleState {
+  nowMs: number;
+  sim: Sim;
+  viewFleet: number | null;
+  selectedId: number | null;
+}
+
+export interface FrameThrottleCheck extends FrameThrottleState {
+  speed: Speed;
+  running: boolean;
+  cameraDirty: boolean;
+}
+
 /**
  * Redraw throttle for the 3D loop: at 64x and Max (while running), limits redraws to MAX_DRAW_MS
  * unless the camera, selection, View Fleet, or Sim identity changed.
@@ -281,28 +303,24 @@ export class FrameThrottle3D {
   private lastViewFleet: number | null = null;
   private lastSelectedId: number | null = null;
 
-  shouldDraw(
-    nowMs: number,
-    speed: Speed,
-    running: boolean,
-    sim: Sim,
-    viewFleet: number | null,
-    selectedId: number | null,
-    cameraDirty: boolean,
-  ): boolean {
-    if (!running || !isSnappedSpeed(speed)) return true;
-    if (cameraDirty) return true;
-    if (sim !== this.lastSim || viewFleet !== this.lastViewFleet || selectedId !== this.lastSelectedId) {
+  shouldDraw(check: FrameThrottleCheck): boolean {
+    if (!check.running || !isSnappedSpeed(check.speed)) return true;
+    if (check.cameraDirty) return true;
+    if (
+      check.sim !== this.lastSim ||
+      check.viewFleet !== this.lastViewFleet ||
+      check.selectedId !== this.lastSelectedId
+    ) {
       return true;
     }
-    return nowMs - this.lastDrawAt >= MAX_DRAW_MS;
+    return check.nowMs - this.lastDrawAt >= MAX_DRAW_MS;
   }
 
-  markDrawn(nowMs: number, sim: Sim, viewFleet: number | null, selectedId: number | null): void {
-    this.lastDrawAt = nowMs;
-    this.lastSim = sim;
-    this.lastViewFleet = viewFleet;
-    this.lastSelectedId = selectedId;
+  markDrawn(state: FrameThrottleState): void {
+    this.lastDrawAt = state.nowMs;
+    this.lastSim = state.sim;
+    this.lastViewFleet = state.viewFleet;
+    this.lastSelectedId = state.selectedId;
   }
 
   reset(): void {

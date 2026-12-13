@@ -107,8 +107,33 @@ function createGuardGeometry(): ExtrudeGeometry {
     bevelSegments: 1,
   });
   geo.rotateX(-Math.PI / 2);
+  // Orient the shield tip along +X so yaw = 0 matches headingToYaw and createScoutGeometry.
+  geo.rotateY(Math.PI / 2);
   geo.translate(0, 0.08, 0);
   return geo;
+}
+
+interface AgentPools {
+  scout: InstancedMesh;
+  hauler: InstancedMesh;
+  digger: InstancedMesh;
+  beacon: InstancedMesh;
+  guard: InstancedMesh;
+  orePayload: InstancedMesh;
+  rubblePayload: InstancedMesh;
+  beaconHalo: InstancedMesh;
+  fleetRing: InstancedMesh;
+  blockedRing: InstancedMesh;
+}
+
+function finalizeInstancedMesh(mesh: InstancedMesh, count: number, hasInstanceColor: boolean): void {
+  mesh.count = count;
+  if (count > 0) {
+    mesh.instanceMatrix.needsUpdate = true;
+    if (hasInstanceColor && mesh.instanceColor) {
+      mesh.instanceColor.needsUpdate = true;
+    }
+  }
 }
 
 /**
@@ -291,36 +316,15 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   }
 
   let agentPoolCapacity = 0;
-  let scoutMesh: InstancedMesh | null = null;
-  let haulerMesh: InstancedMesh | null = null;
-  let diggerMesh: InstancedMesh | null = null;
-  let beaconMesh: InstancedMesh | null = null;
-  let guardMesh: InstancedMesh | null = null;
-  let orePayloadMesh: InstancedMesh | null = null;
-  let rubblePayloadMesh: InstancedMesh | null = null;
-  let beaconHaloMesh: InstancedMesh | null = null;
-  let fleetRingMesh: InstancedMesh | null = null;
-  let blockedRingMesh: InstancedMesh | null = null;
+  let agentPools: AgentPools | null = null;
 
   const disposeAgentPools = () => {
-    for (const mesh of [
-      scoutMesh, haulerMesh, diggerMesh, beaconMesh, guardMesh,
-      orePayloadMesh, rubblePayloadMesh, beaconHaloMesh, fleetRingMesh, blockedRingMesh,
-    ]) {
-      if (!mesh) continue;
+    if (!agentPools) return;
+    for (const mesh of Object.values(agentPools)) {
       scene.remove(mesh);
       mesh.dispose();
     }
-    scoutMesh = null;
-    haulerMesh = null;
-    diggerMesh = null;
-    beaconMesh = null;
-    guardMesh = null;
-    orePayloadMesh = null;
-    rubblePayloadMesh = null;
-    beaconHaloMesh = null;
-    fleetRingMesh = null;
-    blockedRingMesh = null;
+    agentPools = null;
     agentPoolCapacity = 0;
   };
   tracker.add(disposeAgentPools);
@@ -340,21 +344,24 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     return mesh;
   };
 
-  const ensureAgentPools = (needed: number) => {
-    if (needed <= agentPoolCapacity && scoutMesh) return;
+  const ensureAgentPools = (needed: number): AgentPools => {
+    if (needed <= agentPoolCapacity && agentPools) return agentPools;
     disposeAgentPools();
     agentPoolCapacity = Math.max(128, Math.ceil(needed * 1.5));
 
-    scoutMesh = createAgentInstancedMesh(scoutGeo, agentMat, agentPoolCapacity, true);
-    haulerMesh = createAgentInstancedMesh(haulerGeo, agentMat, agentPoolCapacity, true);
-    diggerMesh = createAgentInstancedMesh(diggerGeo, agentMat, agentPoolCapacity, true);
-    beaconMesh = createAgentInstancedMesh(beaconGeo, agentMat, agentPoolCapacity, true);
-    guardMesh = createAgentInstancedMesh(guardGeo, agentMat, agentPoolCapacity, true);
-    orePayloadMesh = createAgentInstancedMesh(orePayloadGeo, orePayloadMat, agentPoolCapacity, true);
-    rubblePayloadMesh = createAgentInstancedMesh(rubblePayloadGeo, rubblePayloadMat, agentPoolCapacity, true);
-    beaconHaloMesh = createAgentInstancedMesh(beaconHaloGeo, beaconHaloMat, agentPoolCapacity, false);
-    fleetRingMesh = createAgentInstancedMesh(fleetRingGeo, fleetRingMat, agentPoolCapacity, false);
-    blockedRingMesh = createAgentInstancedMesh(blockedRingGeo, blockedRingMat, agentPoolCapacity, false);
+    agentPools = {
+      scout: createAgentInstancedMesh(scoutGeo, agentMat, agentPoolCapacity, true),
+      hauler: createAgentInstancedMesh(haulerGeo, agentMat, agentPoolCapacity, true),
+      digger: createAgentInstancedMesh(diggerGeo, agentMat, agentPoolCapacity, true),
+      beacon: createAgentInstancedMesh(beaconGeo, agentMat, agentPoolCapacity, true),
+      guard: createAgentInstancedMesh(guardGeo, agentMat, agentPoolCapacity, true),
+      orePayload: createAgentInstancedMesh(orePayloadGeo, orePayloadMat, agentPoolCapacity, true),
+      rubblePayload: createAgentInstancedMesh(rubblePayloadGeo, rubblePayloadMat, agentPoolCapacity, true),
+      beaconHalo: createAgentInstancedMesh(beaconHaloGeo, beaconHaloMat, agentPoolCapacity, false),
+      fleetRing: createAgentInstancedMesh(fleetRingGeo, fleetRingMat, agentPoolCapacity, false),
+      blockedRing: createAgentInstancedMesh(blockedRingGeo, blockedRingMat, agentPoolCapacity, false),
+    };
+    return agentPools;
   };
 
   // Scratch math objects reused across frames (zero hot-loop allocations).
@@ -368,14 +375,17 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const scratchUp = new Vector3(0, 1, 0);
   const scratchColor = new Color();
 
+  const writeOrientedAgent = (mesh: InstancedMesh, idx: number, wx: number, wz: number, yaw: number) => {
+    scratchPos.set(wx, 0, wz);
+    scratchQuat.setFromAxisAngle(scratchUp, yaw);
+    scratchScale.set(1, 1, 1);
+    scratchMat.compose(scratchPos, scratchQuat, scratchScale);
+    mesh.setMatrixAt(idx, scratchMat);
+    mesh.setColorAt(idx, scratchColor);
+  };
+
   const applyAgentSnapshot = (snap: AgentFrameSnapshot) => {
-    ensureAgentPools(snap.count);
-    if (
-      !scoutMesh || !haulerMesh || !diggerMesh || !beaconMesh || !guardMesh ||
-      !orePayloadMesh || !rubblePayloadMesh || !beaconHaloMesh || !fleetRingMesh || !blockedRingMesh
-    ) {
-      return;
-    }
+    const pools = ensureAgentPools(snap.count);
 
     let scoutCount = 0;
     let haulerCount = 0;
@@ -394,53 +404,41 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       const p = snap.agents[i];
       scratchColor.set(p.color);
 
-      if (p.role === 'scout') {
-        scratchPos.set(p.wx, 0, p.wz);
-        scratchQuat.setFromAxisAngle(scratchUp, p.yaw);
-        scratchScale.set(1, 1, 1);
-        scratchMat.compose(scratchPos, scratchQuat, scratchScale);
-        scoutMesh.setMatrixAt(scoutCount, scratchMat);
-        scoutMesh.setColorAt(scoutCount, scratchColor);
-        scoutCount++;
-      } else if (p.role === 'hauler') {
-        scratchPos.set(p.wx, 0, p.wz);
-        scratchScale.set(p.radiusScale, 1, p.radiusScale);
-        scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
-        haulerMesh.setMatrixAt(haulerCount, scratchMat);
-        haulerMesh.setColorAt(haulerCount, scratchColor);
-        haulerCount++;
-      } else if (p.role === 'digger') {
-        scratchPos.set(p.wx, 0, p.wz);
-        scratchQuat.setFromAxisAngle(scratchUp, p.yaw);
-        scratchScale.set(1, 1, 1);
-        scratchMat.compose(scratchPos, scratchQuat, scratchScale);
-        diggerMesh.setMatrixAt(diggerCount, scratchMat);
-        diggerMesh.setColorAt(diggerCount, scratchColor);
-        diggerCount++;
-      } else if (p.role === 'beacon') {
-        scratchPos.set(p.wx, 0, p.wz);
-        scratchScale.set(1, 1, 1);
-        scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
-        beaconMesh.setMatrixAt(beaconCount, scratchMat);
-        beaconMesh.setColorAt(beaconCount, scratchColor);
-        beaconCount++;
+      switch (p.role) {
+        case 'scout':
+          writeOrientedAgent(pools.scout, scoutCount++, p.wx, p.wz, p.yaw);
+          break;
+        case 'hauler':
+          scratchPos.set(p.wx, 0, p.wz);
+          scratchScale.set(p.radiusScale, 1, p.radiusScale);
+          scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
+          pools.hauler.setMatrixAt(haulerCount, scratchMat);
+          pools.hauler.setColorAt(haulerCount, scratchColor);
+          haulerCount++;
+          break;
+        case 'digger':
+          writeOrientedAgent(pools.digger, diggerCount++, p.wx, p.wz, p.yaw);
+          break;
+        case 'beacon':
+          scratchPos.set(p.wx, 0, p.wz);
+          scratchScale.set(1, 1, 1);
+          scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
+          pools.beacon.setMatrixAt(beaconCount, scratchMat);
+          pools.beacon.setColorAt(beaconCount, scratchColor);
+          beaconCount++;
 
-        if (p.plantedBeacon) {
-          scratchPos.set(p.wx, 0.38, p.wz);
-          scratchQuat.setFromAxisAngle(scratchUp, haloYaw);
-          scratchMat.compose(scratchPos, scratchQuat, scratchScale);
-          beaconHaloMesh.setMatrixAt(haloCount, scratchMat);
-          beaconHaloMesh.setColorAt(haloCount, scratchColor);
-          haloCount++;
-        }
-      } else {
-        scratchPos.set(p.wx, 0, p.wz);
-        scratchQuat.setFromAxisAngle(scratchUp, p.yaw);
-        scratchScale.set(1, 1, 1);
-        scratchMat.compose(scratchPos, scratchQuat, scratchScale);
-        guardMesh.setMatrixAt(guardCount, scratchMat);
-        guardMesh.setColorAt(guardCount, scratchColor);
-        guardCount++;
+          if (p.plantedBeacon) {
+            scratchPos.set(p.wx, 0.38, p.wz);
+            scratchQuat.setFromAxisAngle(scratchUp, haloYaw);
+            scratchMat.compose(scratchPos, scratchQuat, scratchScale);
+            pools.beaconHalo.setMatrixAt(haloCount, scratchMat);
+            pools.beaconHalo.setColorAt(haloCount, scratchColor);
+            haloCount++;
+          }
+          break;
+        case 'guard':
+          writeOrientedAgent(pools.guard, guardCount++, p.wx, p.wz, p.yaw);
+          break;
       }
 
       if (p.carryingOre) {
@@ -448,7 +446,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
         scratchPos.set(p.wx, 0.58 + bob, p.wz);
         scratchScale.set(1, 1, 1);
         scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
-        orePayloadMesh.setMatrixAt(oreCount++, scratchMat);
+        pools.orePayload.setMatrixAt(oreCount++, scratchMat);
       }
 
       if (p.carryingRubble) {
@@ -456,44 +454,34 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
         scratchQuat.setFromAxisAngle(scratchUp, p.yaw);
         scratchScale.set(1, 1, 1);
         scratchMat.compose(scratchPos, scratchQuat, scratchScale);
-        rubblePayloadMesh.setMatrixAt(rubbleCount++, scratchMat);
+        pools.rubblePayload.setMatrixAt(rubbleCount++, scratchMat);
       }
 
       if (p.fleetRing) {
         scratchPos.set(p.wx, 0.03, p.wz);
         scratchScale.set(1, 1, 1);
         scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
-        fleetRingMesh.setMatrixAt(fleetRingCount++, scratchMat);
+        pools.fleetRing.setMatrixAt(fleetRingCount++, scratchMat);
       }
 
       if (p.blockedRing) {
         scratchPos.set(p.wx, 0.035, p.wz);
         scratchScale.set(1, 1, 1);
         scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
-        blockedRingMesh.setMatrixAt(blockedRingCount++, scratchMat);
+        pools.blockedRing.setMatrixAt(blockedRingCount++, scratchMat);
       }
     }
 
-    const finalize = (mesh: InstancedMesh, count: number, hasInstanceColor: boolean) => {
-      mesh.count = count;
-      if (count > 0) {
-        mesh.instanceMatrix.needsUpdate = true;
-        if (hasInstanceColor && mesh.instanceColor) {
-          mesh.instanceColor.needsUpdate = true;
-        }
-      }
-    };
-
-    finalize(scoutMesh, scoutCount, true);
-    finalize(haulerMesh, haulerCount, true);
-    finalize(diggerMesh, diggerCount, true);
-    finalize(beaconMesh, beaconCount, true);
-    finalize(guardMesh, guardCount, true);
-    finalize(beaconHaloMesh, haloCount, true);
-    finalize(orePayloadMesh, oreCount, false);
-    finalize(rubblePayloadMesh, rubbleCount, false);
-    finalize(fleetRingMesh, fleetRingCount, false);
-    finalize(blockedRingMesh, blockedRingCount, false);
+    finalizeInstancedMesh(pools.scout, scoutCount, true);
+    finalizeInstancedMesh(pools.hauler, haulerCount, true);
+    finalizeInstancedMesh(pools.digger, diggerCount, true);
+    finalizeInstancedMesh(pools.beacon, beaconCount, true);
+    finalizeInstancedMesh(pools.guard, guardCount, true);
+    finalizeInstancedMesh(pools.beaconHalo, haloCount, true);
+    finalizeInstancedMesh(pools.orePayload, oreCount, false);
+    finalizeInstancedMesh(pools.rubblePayload, rubbleCount, false);
+    finalizeInstancedMesh(pools.fleetRing, fleetRingCount, false);
+    finalizeInstancedMesh(pools.blockedRing, blockedRingCount, false);
   };
 
   const applyTerrainSnapshot = (snap: TerrainSnapshot, gridSize: number) => {
@@ -696,6 +684,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     clearContextTimer();
     terrainCache.reset();
     throttle.reset();
+    accumulatedDtMs = 0;
     cameraDirty = true;
   };
 
@@ -714,6 +703,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const agentMirror = new AgentMirror3D();
   const throttle = new FrameThrottle3D();
   let lastSim: Sim | null = sim0;
+  let accumulatedDtMs = 0;
   let raf = 0;
 
   const frame = (timestamp: number) => {
@@ -733,6 +723,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       resize();
       terrainCache.reset();
       throttle.reset();
+      accumulatedDtMs = 0;
       if (!preserve) {
         onSimReset();
         applyPose(fitCamera3d(size.w, size.h, s.grid));
@@ -744,13 +735,15 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     clampControlsTarget();
     if (cameraDirty) reportZoomState();
 
+    accumulatedDtMs += dt * 1000;
+
     const vf = viewFleetRef.current;
     const selId = selectedIdRef.current;
     const speed = speedRef.current;
     const running = runningRef.current;
     const now = performance.now();
 
-    if (!throttle.shouldDraw(now, speed, running, s, vf, selId, cameraDirty)) {
+    if (!throttle.shouldDraw({ nowMs: now, speed, running, sim: s, viewFleet: vf, selectedId: selId, cameraDirty })) {
       return;
     }
 
@@ -760,15 +753,16 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     }
 
     const agentSnap = agentMirror.update(s, palette, {
-      dtMs: dt * 1000,
+      dtMs: accumulatedDtMs,
       speed,
       running,
       viewFleet: vf,
     });
+    accumulatedDtMs = 0;
     applyAgentSnapshot(agentSnap);
 
     renderer.render(scene, camera);
-    throttle.markDrawn(now, s, vf, selId);
+    throttle.markDrawn({ nowMs: now, sim: s, viewFleet: vf, selectedId: selId });
     cameraDirty = false;
   };
 
@@ -785,7 +779,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   });
   applyAgentSnapshot(initialAgents);
   renderer.render(scene, camera);
-  throttle.markDrawn(performance.now(), sim0, viewFleetRef.current, selectedIdRef.current);
+  throttle.markDrawn({ nowMs: performance.now(), sim: sim0, viewFleet: viewFleetRef.current, selectedId: selectedIdRef.current });
   raf = requestAnimationFrame(frame);
   tracker.add(() => cancelAnimationFrame(raf));
 
