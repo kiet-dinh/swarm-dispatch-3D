@@ -15,7 +15,9 @@ import {
   BillboardLabelCache3D,
   MINIMAP_ZOOM_THRESHOLD,
   computeStormBar,
+  isDepositVisible,
   projectFrustumToGround,
+  resolveViewVisibility,
 } from './hudAndLabels';
 
 const CROSSHAIR_HALF_PX = 5;
@@ -93,10 +95,8 @@ export class HudOverlay2D {
     width: number,
     height: number,
   ): void {
-    const vf = viewFleet != null && viewFleet >= 0 && viewFleet < s.fleets.length ? viewFleet : null;
-    const seen = vf == null ? s.shown : s.fleets[vf].seen;
-    const seenKey = vf == null ? `all:${s.shownCount}` : `${vf}:${s.fleets[vf].seenCount}`;
-    const rivalView = vf != null && s.fleets[vf].opponent;
+    const vis = resolveViewVisibility(s, viewFleet);
+    const { viewFleet: vf, seen, seenKey } = vis;
 
     this.terrain.update(s, P, seen, seenKey);
 
@@ -112,14 +112,7 @@ export class HudOverlay2D {
     cx.fillStyle = P.ore;
     for (let i = 0; i < s.deposits.length; i++) {
       const d = s.deposits[i];
-      if (d.amt <= 0) continue;
-      const shown =
-        vf == null
-          ? d.seen || d.rivalSeen
-          : rivalView
-            ? d.rivalSeen
-            : d.seen && Boolean(seen[s.grid.idx(d.x, d.y)]);
-      if (!shown) continue;
+      if (d.amt <= 0 || !isDepositVisible(s, d, vis)) continue;
       cx.fillRect(m.x + d.x * k - 1.5, m.y + d.y * k - 1.5, 3, 3);
     }
 
@@ -174,24 +167,25 @@ interface LabelSpriteRecord {
 
 function buildLabelTexture(text: string, color: string): { texture: CanvasTexture; aspect: number } {
   const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d')!;
+  const ctx = canvas.getContext('2d');
   const font = `600 ${LABEL_FONT_PX}px "IBM Plex Mono", monospace`;
-  ctx.font = font;
-  const textWidth = Math.ceil(ctx.measureText(text).width);
+  const textWidth = ctx ? Math.ceil((ctx.font = font, ctx.measureText(text).width)) : text.length * 16;
   const w = Math.max(48, textWidth + LABEL_PAD_X * 2);
   const h = LABEL_HEIGHT_PX;
   canvas.width = w;
   canvas.height = h;
 
-  ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = 'rgba(11, 17, 21, 0.78)';
-  ctx.fillRect(0, 0, w, h);
+  if (ctx) {
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = 'rgba(11, 17, 21, 0.78)';
+    ctx.fillRect(0, 0, w, h);
 
-  ctx.font = font;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = color;
-  ctx.fillText(text, w / 2, h / 2 + 1);
+    ctx.font = font;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = color;
+    ctx.fillText(text, w / 2, h / 2 + 1);
+  }
 
   const texture = new CanvasTexture(canvas);
   texture.colorSpace = SRGBColorSpace;

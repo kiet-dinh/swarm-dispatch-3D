@@ -1104,6 +1104,14 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     cameraDirty = true;
   };
 
+  const cameraMetrics = (s: Sim) => {
+    const pose = getCurrentPose();
+    const fitDist = fitDistance3d(size.w, size.h, s.grid);
+    const zoom = pose.distance > 0 ? fitDist / pose.distance : 1;
+    const cellPx = (size.w / s.grid.w) * zoom;
+    return { pose, zoom, cellPx };
+  };
+
   const reportZoomState = () => {
     const s = simRef.current;
     if (!s) return;
@@ -1161,9 +1169,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     const rect = dom.getBoundingClientRect();
     const px = e.clientX - rect.left;
     const py = e.clientY - rect.top;
-    const pose = getCurrentPose();
-    const fitDist = fitDistance3d(size.w, size.h, s.grid);
-    const zoom = pose.distance > 0 ? fitDist / pose.distance : 1;
+    const { pose, zoom } = cameraMetrics(s);
     const hit = hitTestMinimap(px, py, size.w, size.h, zoom, s.grid);
     if (!hit) return;
     e.stopPropagation();
@@ -1310,10 +1316,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       applyTerrainSnapshot(snap, s.grid.size);
     }
 
-    const currentPose = getCurrentPose();
-    const fitDist = fitDistance3d(size.w, size.h, s.grid);
-    const currentZoom = currentPose.distance > 0 ? fitDist / currentPose.distance : 1;
-    const cellPx = (size.w / s.grid.w) * currentZoom;
+    const { pose: currentPose, zoom: currentZoom, cellPx } = cameraMetrics(s);
 
     const agentSnap = agentMirror.update(s, palette, {
       dtMs: accumulatedDtMs,
@@ -1340,9 +1343,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   };
 
   // Render the initial frame immediately so switching from 2D never flashes blank.
-  const initialPose = getCurrentPose();
-  const initialZoom = initialPose.distance > 0 ? fitDistance3d(size.w, size.h, sim0.grid) / initialPose.distance : 1;
-  const initialCellPx = (size.w / sim0.grid.w) * initialZoom;
+  const { pose: initialPose, zoom: initialZoom, cellPx: initialCellPx } = cameraMetrics(sim0);
   const initialSnap = terrainCache.update(sim0, palette, viewFleetRef.current);
   if (initialSnap.changed) {
     applyTerrainSnapshot(initialSnap, sim0.grid.size);

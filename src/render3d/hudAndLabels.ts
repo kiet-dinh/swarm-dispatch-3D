@@ -1,5 +1,5 @@
 import { fleetLetter, played, rivalFleet } from '../sim';
-import type { Sim } from '../sim';
+import type { Deposit, Sim } from '../sim';
 import { minimapRect } from '../render/camera';
 import { CAMERA_FOV_DEG, cellToWorld, clampCamera3d, worldToCell } from './sceneController';
 import type { Camera3DPose, GridSize } from './sceneController';
@@ -193,6 +193,29 @@ interface CachedLabelState {
   color: string;
 }
 
+export interface ResolvedViewVisibility {
+  viewFleet: number | null;
+  seen: Uint8Array;
+  seenKey: string;
+  rivalView: boolean;
+}
+
+/** Resolve the active View Fleet perspective into its Visibility mask and cache key. */
+export function resolveViewVisibility(s: Sim, viewFleet: number | null): ResolvedViewVisibility {
+  const vf = viewFleet != null && viewFleet >= 0 && viewFleet < s.fleets.length ? viewFleet : null;
+  const seen = vf == null ? s.shown : s.fleets[vf].seen;
+  const seenKey = vf == null ? `all:${s.shownCount}` : `${vf}:${s.fleets[vf].seenCount}`;
+  const rivalView = vf != null && s.fleets[vf].opponent;
+  return { viewFleet: vf, seen, seenKey, rivalView };
+}
+
+/** True when an Ore deposit is visible under the resolved View Fleet Visibility mask. */
+export function isDepositVisible(s: Sim, d: Deposit, vis: ResolvedViewVisibility): boolean {
+  if (vis.viewFleet == null) return d.seen || d.rivalSeen;
+  if (vis.rivalView) return d.rivalSeen;
+  return d.seen && Boolean(vis.seen[s.grid.idx(d.x, d.y)]);
+}
+
 /**
  * Pure-TS cache for zoomed-in 3D Base and Ore deposit billboard labels.
  * Enforces 2D detail thresholds, View Fleet Visibility honesty, and text/color-change-only texture rebuilds.
@@ -237,9 +260,8 @@ export class BillboardLabelCache3D {
     this.outRemoved.length = 0;
 
     const { viewFleet, cellPx } = options;
-    const vf = viewFleet != null && viewFleet >= 0 && viewFleet < s.fleets.length ? viewFleet : null;
-    const seen = vf == null ? s.shown : s.fleets[vf].seen;
-    const rivalView = vf != null && s.fleets[vf].opponent;
+    const vis = resolveViewVisibility(s, viewFleet);
+    const { viewFleet: vf, seen } = vis;
     const halfW = s.grid.w / 2;
     const halfH = s.grid.h / 2;
 
@@ -279,14 +301,7 @@ export class BillboardLabelCache3D {
     if (cellPx >= DETAIL_CELL_PX) {
       for (let di = 0; di < s.deposits.length; di++) {
         const d = s.deposits[di];
-        if (d.dropped) continue;
-        const shown =
-          vf == null
-            ? d.seen || d.rivalSeen
-            : rivalView
-              ? d.rivalSeen
-              : d.seen && Boolean(seen[s.grid.idx(d.x, d.y)]);
-        if (!shown) continue;
+        if (d.dropped || !isDepositVisible(s, d, vis)) continue;
 
         const text = d.amt > 0 ? String(d.amt) : 'empty';
         const color = d.amt > 0 ? palette.ink : palette.mute;
