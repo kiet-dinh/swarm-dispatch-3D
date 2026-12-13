@@ -1,0 +1,285 @@
+import { DIG } from '../sim';
+import type { Sim } from '../sim';
+import { centerOn, clampCamera, maxZoom, toView } from '../render/camera';
+import type { Camera } from '../render/camera';
+
+export interface GridSize {
+  w: number;
+  h: number;
+}
+
+/** 3D camera spherical/target pose on the ground plane (y = 0). */
+export interface Camera3DPose {
+  targetX: number;
+  targetZ: number;
+  distance: number;
+  /** Polar angle from +Y axis in radians (0 = straight down, PI/2 = horizon). */
+  polar: number;
+  /** Azimuth angle around +Y axis in radians (0 = South looking North). */
+  azimuth: number;
+}
+
+export const CAMERA_FOV_DEG = 45;
+export const MIN_POLAR_ANGLE = (15 * Math.PI) / 180;
+export const MAX_POLAR_ANGLE = (70 * Math.PI) / 180;
+export const DEFAULT_POLAR_ANGLE = (48 * Math.PI) / 180;
+const FIT_MARGIN = 1.05;
+
+/** Palette colors needed for the terrain diorama. */
+export interface TerrainPalette {
+  ground: string;
+  fog: string;
+  rock: string;
+  rubble: string;
+}
+
+/** Packed 3D instance positions/scales for terrain geometry. */
+export interface TerrainSnapshot {
+  changed: boolean;
+  /** Packed [x, z, ...] pairs for unseen fog tiles. */
+  fogCoords: Float32Array;
+  fogCount: number;
+  /** Packed [x, z, ...] pairs for seen solid rock blocks. */
+  rockCoords: Float32Array;
+  rockCount: number;
+  /** Packed [x, z, scaleY, ...] triples for seen Rubble blocks. */
+  rubbleData: Float32Array;
+  rubbleCount: number;
+}
+
+/** Minimum vertical scale factor for partial Rubble so shallow piles stay visible. */
+const MIN_RUBBLE_SCALE_Y = 0.18;
+
+/** Map fractional 2D cell coordinates into centered 3D ground-plane coordinates (Y-up, +X east, +Z south). */
+export function cellToWorld(cx: number, cy: number, grid: GridSize): { x: number; z: number } {
+  return { x: cx - grid.w / 2, z: cy - grid.h / 2 };
+}
+
+/** Map centered 3D ground-plane coordinates back into fractional 2D cell coordinates. */
+export function worldToCell(wx: number, wz: number, grid: GridSize): { x: number; y: number } {
+  return { x: wx + grid.w / 2, y: wz + grid.h / 2 };
+}
+
+/**
+ * Pure-TS terrain/Visibility cache for the 3D diorama.
+ * Rebuilds packed instance buffers only when Sim identity, View Fleet Visibility, Terrain Version, or palette changes.
+ * Unseen cells (!seen[i]) emit fog tiles only and zero rock or Rubble instances.
+ */
+export class TerrainCache3D {
+  private sim: Sim | null = null;
+  private key = '';
+  private capacity = 0;
+  private fogCoords = new Float32Array(0);
+  private rockCoords = new Float32Array(0);
+  private rubbleData = new Float32Array(0);
+  private fogCount = 0;
+  private rockCount = 0;
+  private rubbleCount = 0;
+  private _rebuildCount = 0;
+
+  get rebuildCount(): number {
+    return this._rebuildCount;
+  }
+
+  reset(): void {
+    this.sim = null;
+    this.key = '';
+  }
+
+  update(s: Sim, palette: TerrainPalette, viewFleet: number | null = null): TerrainSnapshot {
+    const vf = viewFleet != null && viewFleet >= 0 && viewFleet < s.fleets.length ? viewFleet : null;
+    const seen = vf == null ? s.shown : s.fleets[vf].seen;
+    const seenKey = vf == null ? `all:${s.shownCount}` : `${vf}:${s.fleets[vf].seenCount}`;
+    const key = `${seenKey}:${s.terrainV}:${palette.fog}:${palette.rock}:${palette.ground}:${palette.rubble}`;
+
+    if (s === this.sim && key === this.key) {
+      return {
+        changed: false,
+        fogCoords: this.fogCoords,
+        fogCount: this.fogCount,
+        rockCoords: this.rockCoords,
+        rockCount: this.rockCount,
+        rubbleData: this.rubbleData,
+        rubbleCount: this.rubbleCount,
+      };
+    }
+
+    this.sim = s;
+    this.key = key;
+    this._rebuildCount++;
+
+    const { w, h, size } = s.grid;
+    if (size > this.capacity) {
+      this.capacity = size;
+      this.fogCoords = new Float32Array(size * 2);
+      this.rockCoords = new Float32Array(size * 2);
+      this.rubbleData = new Float32Array(size * 3);
+    }
+
+    const halfW = w / 2;
+    const halfH = h / 2;
+    let fi = 0;
+    let ri = 0;
+    let bi = 0;
+
+    for (let y = 0; y < h; y++) {
+      const wz = y + 0.5 - halfH;
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const i = row + x;
+        const wx = x + 0.5 - halfW;
+        if (!seen[i]) {
+          this.fogCoords[fi++] = wx;
+          this.fogCoords[fi++] = wz;
+          continue;
+        }
+        const cellRock = s.rock[i];
+        if (cellRock === 1) {
+          this.rockCoords[ri++] = wx;
+          this.rockCoords[ri++] = wz;
+        } else if (cellRock === 2) {
+          const left = s.rubble[i];
+          const scaleY = left >= DIG.cellCap
+            ? 1
+            : Math.max(MIN_RUBBLE_SCALE_Y, Math.min(1, left / DIG.cellCap));
+          this.rubbleData[bi++] = wx;
+          this.rubbleData[bi++] = wz;
+          this.rubbleData[bi++] = scaleY;
+        }
+      }
+    }
+
+    this.fogCount = fi / 2;
+    this.rockCount = ri / 2;
+    this.rubbleCount = bi / 3;
+
+    return {
+      changed: true,
+      fogCoords: this.fogCoords,
+      fogCount: this.fogCount,
+      rockCoords: this.rockCoords,
+      rockCount: this.rockCount,
+      rubbleData: this.rubbleData,
+      rubbleCount: this.rubbleCount,
+    };
+  }
+}
+
+/** Orbit distance at zoom = 1 so the entire map fits comfortably inside the perspective frustum. */
+export function fitDistance3d(width: number, height: number, grid: GridSize, fovDeg = CAMERA_FOV_DEG): number {
+  const aspect = height > 0 ? width / height : grid.w / grid.h;
+  const tanHalfV = Math.tan((fovDeg * Math.PI) / 360);
+  const tanHalfH = tanHalfV * aspect;
+  const dH = (grid.w / 2) / tanHalfH;
+  const dV = (grid.h / 2) / tanHalfV;
+  return Math.max(dH, dV) * FIT_MARGIN;
+}
+
+/** Minimum and maximum orbit distances corresponding to 2D zoom bounds [1, maxZoom]. */
+export function distanceBounds3d(width: number, height: number, grid: GridSize, fovDeg = CAMERA_FOV_DEG) {
+  const maxDistance = fitDistance3d(width, height, grid, fovDeg);
+  const minDistance = maxDistance / maxZoom(width, grid);
+  return { minDistance, maxDistance };
+}
+
+/** Default 3D camera pose framing the entire map at the default tactical tilt. */
+export function fitCamera3d(width: number, height: number, grid: GridSize, fovDeg = CAMERA_FOV_DEG): Camera3DPose {
+  return {
+    targetX: 0,
+    targetZ: 0,
+    distance: fitDistance3d(width, height, grid, fovDeg),
+    polar: DEFAULT_POLAR_ANGLE,
+    azimuth: 0,
+  };
+}
+
+/** Clamp a 3D camera pose to valid polar angle, zoom distance, and ground-plane map bounds. */
+export function clampCamera3d(
+  pose: Camera3DPose,
+  width: number,
+  height: number,
+  grid: GridSize,
+  fovDeg = CAMERA_FOV_DEG,
+): Camera3DPose {
+  const { minDistance, maxDistance } = distanceBounds3d(width, height, grid, fovDeg);
+  const halfW = grid.w / 2;
+  const halfH = grid.h / 2;
+  return {
+    targetX: Math.min(halfW, Math.max(-halfW, pose.targetX)),
+    targetZ: Math.min(halfH, Math.max(-halfH, pose.targetZ)),
+    distance: Math.min(maxDistance, Math.max(minDistance, pose.distance)),
+    polar: Math.min(MAX_POLAR_ANGLE, Math.max(MIN_POLAR_ANGLE, pose.polar)),
+    azimuth: pose.azimuth,
+  };
+}
+
+/** Convert a 2D camera into a matching 3D camera pose preserving center and zoom. */
+export function camera2dTo3d(
+  cam: Camera,
+  width: number,
+  height: number,
+  grid: GridSize,
+  polar = DEFAULT_POLAR_ANGLE,
+  azimuth = 0,
+  fovDeg = CAMERA_FOV_DEG,
+): Camera3DPose {
+  const clamped = clampCamera(cam, width, height, grid);
+  const view = toView(clamped, width, height, grid);
+  const cx = view.x + (width / view.cell) / 2;
+  const cy = view.y + (height / view.cell) / 2;
+  const target = cellToWorld(cx, cy, grid);
+  const distance = fitDistance3d(width, height, grid, fovDeg) / clamped.zoom;
+  return clampCamera3d({ targetX: target.x, targetZ: target.z, distance, polar, azimuth }, width, height, grid, fovDeg);
+}
+
+/** Convert a 3D camera pose back into a matching 2D camera preserving center and approximate zoom. */
+export function camera3dTo2d(
+  pose: Camera3DPose,
+  width: number,
+  height: number,
+  grid: GridSize,
+  fovDeg = CAMERA_FOV_DEG,
+): Camera {
+  const fitDist = fitDistance3d(width, height, grid, fovDeg);
+  const zoom = pose.distance > 0 ? fitDist / pose.distance : 1;
+  const cell = worldToCell(pose.targetX, pose.targetZ, grid);
+  return centerOn({ zoom, x: 0, y: 0 }, cell.x, cell.y, width, height, grid);
+}
+
+/**
+ * Mirror 2D's `sameStart` rule: rule edits before the mission starts (tick 0 on the same level)
+ * preserve camera framing; mission switches, resets after ticks, or new maps reset to Fit.
+ */
+export function shouldPreserveCameraOnSimChange(prev: Sim | null, next: Sim): boolean {
+  return Boolean(prev && prev.level === next.level && prev.tick === 0 && next.tick === 0);
+}
+
+/** Tracks GPU allocations, controls, observers, and DOM listeners for clean LIFO disposal. */
+export class DisposalTracker {
+  private items: Array<{ label: string; dispose: () => void }> = [];
+  private _disposedCount = 0;
+
+  get activeCount(): number {
+    return this.items.length;
+  }
+
+  get disposedCount(): number {
+    return this._disposedCount;
+  }
+
+  add(label: string, dispose: () => void): void {
+    this.items.push({ label, dispose });
+  }
+
+  disposeAll(): void {
+    while (this.items.length > 0) {
+      const item = this.items.pop()!;
+      this._disposedCount++;
+      try {
+        item.dispose();
+      } catch {
+        // Keep cleaning up remaining GPU/DOM resources even if one throws.
+      }
+    }
+  }
+}
