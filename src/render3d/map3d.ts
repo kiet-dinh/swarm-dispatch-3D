@@ -23,8 +23,10 @@ import {
   OctahedronGeometry,
   PCFShadowMap,
   PerspectiveCamera,
+  Plane,
   PlaneGeometry,
   Quaternion,
+  Raycaster,
   RingGeometry,
   Scene,
   Shape,
@@ -33,9 +35,11 @@ import {
   TOUCH,
   Timer,
   TorusGeometry,
+  Vector2,
   Vector3,
   WebGLRenderer,
 } from 'three';
+import type { Intersection } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { Sim } from '../sim';
 import type { Speed } from '../game/frame';
@@ -52,6 +56,14 @@ import {
 import type { WorldLayersSnapshot } from './worldLayers';
 import { applyMinimapJump, hitTestMinimap } from './hudAndLabels';
 import { BillboardLabelLayer3D, HudOverlay2D } from './hudOverlay';
+import {
+  computeSelectionOverlay,
+  findProjectedAgent,
+  followDistance3d,
+  isClickGesture,
+  pickAgentHybrid,
+  stepFollowCamera3d,
+} from './interaction';
 import {
   CAMERA_FOV_DEG,
   DisposalTracker,
@@ -72,11 +84,14 @@ export interface Map3DOptions {
   simRef: MutableRefObject<Sim | null>;
   viewFleetRef: MutableRefObject<number | null>;
   selectedIdRef: MutableRefObject<number | null>;
+  followRef: MutableRefObject<boolean>;
   speedRef: MutableRefObject<Speed>;
   runningRef: MutableRefObject<boolean>;
   initialCamera2D: Camera;
   onResize: (w: number, h: number) => void;
   onZoomChange: (zoom: number, isFit: boolean) => void;
+  onSelect: (id: number | null) => void;
+  onCancelFollow: () => void;
   onSimReset: () => void;
   onMinimapJump?: () => void;
   onFallback: (reason: string) => void;
@@ -100,6 +115,8 @@ const LIVE_LINK_Y = 0.035;
 const BASE_Y = 0.04;
 const PING_DOME_Y = 0.02;
 const PING_RING_Y = 0.06;
+const SELECTION_Y = 0.055;
+const SELECTION_TARGET_Y = 0.12;
 const BEACON_LINK_Y = 0.42;
 const CONTEXT_LOST_GRACE_MS = 1500;
 const FIT_ANGLE_EPS = 0.03;
@@ -358,11 +375,14 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     simRef,
     viewFleetRef,
     selectedIdRef,
+    followRef,
     speedRef,
     runningRef,
     initialCamera2D,
     onResize,
     onZoomChange,
+    onSelect,
+    onCancelFollow,
     onSimReset,
     onMinimapJump,
     onFallback,
@@ -383,7 +403,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
   const dom = renderer.domElement;
   dom.className = 'map3d-canvas';
-  dom.setAttribute('aria-label', '3D simulation map. Left-drag to pan, right-drag or Shift-drag to orbit and tilt, scroll or pinch to zoom.');
+  dom.setAttribute('aria-label', '3D simulation map. Click an agent to inspect it. Left-drag to pan, right-drag or Shift-drag to orbit and tilt, scroll or pinch to zoom.');
   container.appendChild(dom);
   tracker.add(() => {
     if (dom.parentElement === container) container.removeChild(dom);
@@ -536,6 +556,13 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
   let agentPoolCapacity = 0;
   let agentPools: AgentPools | null = null;
+  let pickTargets: InstancedMesh[] = [];
+  let scoutIds = new Int32Array(0);
+  let haulerIds = new Int32Array(0);
+  let diggerIds = new Int32Array(0);
+  let beaconIds = new Int32Array(0);
+  let guardIds = new Int32Array(0);
+  const pickIdMap = new Map<InstancedMesh, Int32Array>();
 
   const disposeAgentPools = () => {
     if (!agentPools) return;
@@ -544,6 +571,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       mesh.dispose();
     }
     agentPools = null;
+    pickTargets = [];
+    pickIdMap.clear();
     agentPoolCapacity = 0;
   };
   tracker.add(disposeAgentPools);
@@ -580,6 +609,18 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       fleetRing: createAgentInstancedMesh(fleetRingGeo, fleetRingMat, agentPoolCapacity, false),
       blockedRing: createAgentInstancedMesh(blockedRingGeo, blockedRingMat, agentPoolCapacity, false),
     };
+    scoutIds = new Int32Array(agentPoolCapacity);
+    haulerIds = new Int32Array(agentPoolCapacity);
+    diggerIds = new Int32Array(agentPoolCapacity);
+    beaconIds = new Int32Array(agentPoolCapacity);
+    guardIds = new Int32Array(agentPoolCapacity);
+    pickTargets = [agentPools.scout, agentPools.hauler, agentPools.digger, agentPools.beacon, agentPools.guard];
+    pickIdMap.clear();
+    pickIdMap.set(agentPools.scout, scoutIds);
+    pickIdMap.set(agentPools.hauler, haulerIds);
+    pickIdMap.set(agentPools.digger, diggerIds);
+    pickIdMap.set(agentPools.beacon, beaconIds);
+    pickIdMap.set(agentPools.guard, guardIds);
     return agentPools;
   };
 
@@ -711,6 +752,49 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     true,
     false,
   );
+  const selectionRingLines = new DynamicLinePool(
+    scene,
+    new LineBasicMaterial({ color: palette.ink }),
+    false,
+    false,
+  );
+  const selectionVisionLines = new DynamicLinePool(
+    scene,
+    new LineDashedMaterial({
+      color: palette.ink,
+      dashSize: 0.45,
+      gapSize: 0.45,
+      transparent: true,
+      opacity: 0.5,
+      depthWrite: false,
+    }),
+    true,
+    false,
+  );
+  const selectionRadioLines = new DynamicLinePool(
+    scene,
+    new LineDashedMaterial({
+      color: palette.radio,
+      dashSize: 0.25,
+      gapSize: 0.55,
+      transparent: true,
+      opacity: 0.5,
+      depthWrite: false,
+    }),
+    true,
+    false,
+  );
+  const selectionTargetLines = new DynamicLinePool(
+    scene,
+    new LineBasicMaterial({
+      color: palette.ink,
+      transparent: true,
+      opacity: 0.5,
+      depthWrite: false,
+    }),
+    false,
+    false,
+  );
 
   for (const pool of [
     baseSolidLines,
@@ -720,6 +804,10 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     depositDepletedLines,
     beaconActiveLines,
     beaconDimLines,
+    selectionRingLines,
+    selectionVisionLines,
+    selectionRadioLines,
+    selectionTargetLines,
   ]) {
     tracker.add(() => pool.dispose(scene));
   }
@@ -734,6 +822,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const scratchSpherical = new Spherical();
   const scratchUp = new Vector3(0, 1, 0);
   const scratchColor = new Color();
+  const raycaster = new Raycaster();
+  const scratchNdc = new Vector2();
+  const groundPlane = new Plane(new Vector3(0, 1, 0), 0);
+  const scratchGroundHit = new Vector3();
+  const pickHits: Intersection[] = [];
   const groundColor = new Color(palette.ground);
   const lineColor = new Color(palette.line);
   const trailColor = new Color(palette.trail);
@@ -771,9 +864,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
       switch (p.role) {
         case 'scout':
+          scoutIds[scoutCount] = p.id;
           writeOrientedAgent(pools.scout, scoutCount++, p.wx, p.wz, p.yaw);
           break;
         case 'hauler':
+          haulerIds[haulerCount] = p.id;
           scratchPos.set(p.wx, 0, p.wz);
           scratchScale.set(p.radiusScale, 1, p.radiusScale);
           scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
@@ -782,9 +877,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
           haulerCount++;
           break;
         case 'digger':
+          diggerIds[diggerCount] = p.id;
           writeOrientedAgent(pools.digger, diggerCount++, p.wx, p.wz, p.yaw);
           break;
         case 'beacon':
+          beaconIds[beaconCount] = p.id;
           scratchPos.set(p.wx, 0, p.wz);
           scratchScale.set(1, 1, 1);
           scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
@@ -802,6 +899,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
           }
           break;
         case 'guard':
+          guardIds[guardCount] = p.id;
           writeOrientedAgent(pools.guard, guardCount++, p.wx, p.wz, p.yaw);
           break;
       }
@@ -1055,6 +1153,10 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     depositDepletedLines.material.color.set(p.ore);
     beaconActiveLines.material.color.set(p.beacon);
     beaconDimLines.material.color.set(p.beacon);
+    selectionRingLines.material.color.set(p.ink);
+    selectionVisionLines.material.color.set(p.ink);
+    selectionRadioLines.material.color.set(p.radio);
+    selectionTargetLines.material.color.set(p.ink);
     groundColor.set(p.ground);
     lineColor.set(p.line);
     trailColor.set(p.trail);
@@ -1161,25 +1263,178 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   dom.addEventListener('contextmenu', onContextMenu);
   tracker.add(() => dom.removeEventListener('contextmenu', onContextMenu));
 
-  // Intercept minimap clicks in capture phase before OrbitControls starts a pan/orbit gesture.
-  const onPointerDownCapture = (e: PointerEvent) => {
-    if (e.button !== 0) return;
-    const s = simRef.current;
-    if (!s) return;
-    const rect = dom.getBoundingClientRect();
-    const px = e.clientX - rect.left;
-    const py = e.clientY - rect.top;
-    const { pose, zoom } = cameraMetrics(s);
-    const hit = hitTestMinimap(px, py, size.w, size.h, zoom, s.grid);
-    if (!hit) return;
-    e.stopPropagation();
-    e.preventDefault();
-    applyPose(applyMinimapJump(pose, hit, size.w, size.h, s.grid));
-    reportZoomState();
-    onMinimapJump?.();
+  const applySelectionOverlay = (
+    s: Sim,
+    agentSnap: AgentFrameSnapshot,
+    selectedId: number | null,
+    cellPx: number,
+  ) => {
+    selectionRingLines.begin();
+    selectionVisionLines.begin();
+    selectionRadioLines.begin();
+    selectionTargetLines.begin();
+
+    const overlay = computeSelectionOverlay(s, agentSnap, selectedId, palette, cellPx);
+    if (overlay) {
+      selectionRingLines.pushCircle(overlay.wx, SELECTION_Y, overlay.wz, overlay.ringRadius, 36);
+      selectionVisionLines.pushCircle(overlay.wx, SELECTION_Y, overlay.wz, overlay.visionRadius, 64);
+      if (overlay.radioRadius != null) {
+        selectionRadioLines.pushCircle(overlay.wx, SELECTION_Y, overlay.wz, overlay.radioRadius, 72);
+      }
+      if (overlay.target) {
+        selectionTargetLines.pushSegment(
+          overlay.wx,
+          SELECTION_TARGET_Y,
+          overlay.wz,
+          overlay.target.x,
+          SELECTION_TARGET_Y,
+          overlay.target.z,
+        );
+      }
+    }
+
+    selectionRingLines.commit();
+    selectionVisionLines.commit();
+    selectionRadioLines.commit();
+    selectionTargetLines.commit();
   };
+
+  let lastAgentSnap: AgentFrameSnapshot | null = null;
+  let prevFollow = followRef.current;
+  let followZoomIn = followRef.current;
+
+  const activePointers = new Set<number>();
+  let clickPointerId: number | null = null;
+  let downX = 0;
+  let downY = 0;
+  let pointerDragged = false;
+  let downIsPan = false;
+
+  const pickAtClientPoint = (clientX: number, clientY: number) => {
+    const s = simRef.current;
+    if (!s || !lastAgentSnap) return;
+    const rect = dom.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    scratchNdc.set((px / rect.width) * 2 - 1, -(py / rect.height) * 2 + 1);
+    camera.updateMatrixWorld();
+    raycaster.setFromCamera(scratchNdc, camera);
+
+    // 1. Direct 3D Agent mesh raycast hit against visible InstancedMesh pools.
+    let directHitAgentId: number | null = null;
+    if (pickTargets.length > 0) {
+      pickHits.length = 0;
+      raycaster.intersectObjects(pickTargets, false, pickHits);
+      for (let i = 0; i < pickHits.length; i++) {
+        const hit = pickHits[i];
+        if (hit.instanceId == null || !(hit.object instanceof InstancedMesh)) continue;
+        const ids = pickIdMap.get(hit.object);
+        if (ids && hit.instanceId < ids.length) {
+          directHitAgentId = ids[hit.instanceId];
+          break;
+        }
+      }
+    }
+
+    // 2. Ground-plane (y = 0) fallback intersection.
+    const groundHit = raycaster.ray.intersectPlane(groundPlane, scratchGroundHit)
+      ? { wx: scratchGroundHit.x, wz: scratchGroundHit.z }
+      : null;
+
+    const { cellPx } = cameraMetrics(s);
+    const picked = pickAgentHybrid({
+      directHitAgentId,
+      groundHit,
+      snapshot: lastAgentSnap,
+      cellPx,
+    });
+    if (picked == null) {
+      followZoomIn = false;
+      onCancelFollow();
+    }
+    onSelect(picked);
+    cameraDirty = true;
+  };
+
+  // Intercept minimap clicks in capture phase before OrbitControls starts a pan/orbit gesture,
+  // and track click-vs-drag / manual-pan gestures for hybrid picking and Follow cancellation.
+  const onPointerDownCapture = (e: PointerEvent) => {
+    activePointers.add(e.pointerId);
+    const s = simRef.current;
+    if (e.button === 0 && activePointers.size === 1 && s) {
+      const rect = dom.getBoundingClientRect();
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      const { pose, zoom } = cameraMetrics(s);
+      const hit = hitTestMinimap(px, py, size.w, size.h, zoom, s.grid);
+      if (hit) {
+        e.stopPropagation();
+        e.preventDefault();
+        activePointers.delete(e.pointerId);
+        clickPointerId = null;
+        followZoomIn = false;
+        applyPose(applyMinimapJump(pose, hit, size.w, size.h, s.grid));
+        reportZoomState();
+        onMinimapJump?.();
+        onCancelFollow();
+        return;
+      }
+      clickPointerId = e.pointerId;
+      downX = e.clientX;
+      downY = e.clientY;
+      pointerDragged = false;
+      downIsPan = !e.shiftKey && !e.ctrlKey && !e.metaKey;
+    } else {
+      pointerDragged = true;
+      downIsPan = false;
+      followZoomIn = false;
+    }
+  };
+
+  const onPointerMove = (e: PointerEvent) => {
+    if (e.pointerId !== clickPointerId || pointerDragged) return;
+    if (!isClickGesture(e.clientX - downX, e.clientY - downY)) {
+      pointerDragged = true;
+      if (downIsPan && followRef.current) {
+        followZoomIn = false;
+        onCancelFollow();
+      }
+    }
+  };
+
+  const onPointerEnd = (e: PointerEvent) => {
+    activePointers.delete(e.pointerId);
+    const wasClick =
+      e.type === 'pointerup' &&
+      e.pointerId === clickPointerId &&
+      !pointerDragged &&
+      activePointers.size === 0;
+    if (e.pointerId === clickPointerId) {
+      clickPointerId = null;
+    }
+    if (wasClick) {
+      pickAtClientPoint(e.clientX, e.clientY);
+    }
+  };
+
+  const onWheel = () => {
+    followZoomIn = false;
+  };
+
   dom.addEventListener('pointerdown', onPointerDownCapture, { capture: true });
-  tracker.add(() => dom.removeEventListener('pointerdown', onPointerDownCapture, { capture: true }));
+  dom.addEventListener('pointermove', onPointerMove);
+  dom.addEventListener('pointerup', onPointerEnd);
+  dom.addEventListener('pointercancel', onPointerEnd);
+  dom.addEventListener('wheel', onWheel, { passive: true });
+  tracker.add(() => {
+    dom.removeEventListener('pointerdown', onPointerDownCapture, { capture: true });
+    dom.removeEventListener('pointermove', onPointerMove);
+    dom.removeEventListener('pointerup', onPointerEnd);
+    dom.removeEventListener('pointercancel', onPointerEnd);
+    dom.removeEventListener('wheel', onWheel);
+  });
 
   const resize = () => {
     const s = simRef.current;
@@ -1289,6 +1544,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       throttle.reset();
       accumulatedDtMs = 0;
       if (!preserve) {
+        followZoomIn = false;
         onSimReset();
         applyPose(fitCamera3d(size.w, size.h, s.grid));
       }
@@ -1303,9 +1559,18 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
     const vf = viewFleetRef.current;
     const selId = selectedIdRef.current;
+    const follow = followRef.current;
     const speed = speedRef.current;
     const running = runningRef.current;
     const now = performance.now();
+
+    if (follow && !prevFollow) {
+      followZoomIn = true;
+      cameraDirty = true;
+    } else if (!follow && prevFollow) {
+      followZoomIn = false;
+    }
+    prevFollow = follow;
 
     if (!throttle.shouldDraw({ nowMs: now, speed, running, sim: s, viewFleet: vf, selectedId: selId, cameraDirty })) {
       return;
@@ -1316,16 +1581,37 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       applyTerrainSnapshot(snap, s.grid.size);
     }
 
-    const { pose: currentPose, zoom: currentZoom, cellPx } = cameraMetrics(s);
-
+    const frameDtMs = accumulatedDtMs;
     const agentSnap = agentMirror.update(s, palette, {
-      dtMs: accumulatedDtMs,
+      dtMs: frameDtMs,
       speed,
       running,
       viewFleet: vf,
     });
+    lastAgentSnap = agentSnap;
+
+    if (follow && selId != null) {
+      const target = findProjectedAgent(agentSnap, selId);
+      if (target) {
+        const nextPose = stepFollowCamera3d(getCurrentPose(), target, {
+          dtSec: Math.min(0.1, frameDtMs / 1000),
+          width: size.w,
+          height: size.h,
+          grid: s.grid,
+          zoomIn: followZoomIn,
+        });
+        if (followZoomIn && nextPose.distance <= followDistance3d(size.w, size.h, s.grid) + 0.05) {
+          followZoomIn = false;
+        }
+        applyPose(nextPose);
+        reportZoomState();
+      }
+    }
+
+    const { pose: currentPose, zoom: currentZoom, cellPx } = cameraMetrics(s);
+
     const worldSnap = worldLayers.update(s, palette, {
-      dtMs: accumulatedDtMs,
+      dtMs: frameDtMs,
       speed,
       running,
       viewFleet: vf,
@@ -1334,6 +1620,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     accumulatedDtMs = 0;
     applyAgentSnapshot(agentSnap);
     applyWorldLayersSnapshot(worldSnap);
+    applySelectionOverlay(s, agentSnap, selId, cellPx);
     billboardLabels.update(s, palette, vf, cellPx);
 
     renderer.render(scene, camera);
@@ -1354,6 +1641,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     running: runningRef.current,
     viewFleet: viewFleetRef.current,
   });
+  lastAgentSnap = initialAgents;
   const initialWorld = worldLayers.update(sim0, palette, {
     dtMs: 0,
     speed: speedRef.current,
@@ -1363,6 +1651,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   });
   applyAgentSnapshot(initialAgents);
   applyWorldLayersSnapshot(initialWorld);
+  applySelectionOverlay(sim0, initialAgents, selectedIdRef.current, initialCellPx);
   billboardLabels.update(sim0, palette, viewFleetRef.current, initialCellPx);
   renderer.render(scene, camera);
   hudOverlay.render(sim0, initialPose, initialZoom, viewFleetRef.current, palette, size.w, size.h);
@@ -1374,6 +1663,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     zoomBy(factor: number) {
       const s = simRef.current;
       if (!s || factor <= 0) return;
+      followZoomIn = false;
       const pose = getCurrentPose();
       const { minDistance, maxDistance } = distanceBounds3d(size.w, size.h, s.grid);
       const nextDist = Math.min(maxDistance, Math.max(minDistance, pose.distance / factor));
@@ -1383,6 +1673,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     fit() {
       const s = simRef.current;
       if (!s) return;
+      followZoomIn = false;
       applyPose(fitCamera3d(size.w, size.h, s.grid));
       reportZoomState();
     },
