@@ -95,7 +95,15 @@ export default function App() {
               />
             </div>
           )}
-          <MapCanvas simRef={g.simRef} selectedId={g.selectedId} viewFleet={g.viewFleet} onSelect={g.select} drawEveryMs={g.running && g.speed === 'max' ? MAX_DRAW_MS : 0}>
+          <MapCanvas
+            simRef={g.simRef}
+            selectedId={g.selectedId}
+            viewFleet={g.viewFleet}
+            onSelect={g.select}
+            drawEveryMs={g.running && g.speed === 'max' ? MAX_DRAW_MS : 0}
+            speed={g.speed}
+            running={g.running}
+          >
             {g.debriefOpen && sim.over && (
               <RunReport
                 sim={sim}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MutableRefObject, PointerEvent, ReactNode } from 'react';
 import type { Sim } from '../sim';
+import type { Speed } from '../game/frame';
 import { TerrainLayer, drawMap, readPalette } from '../render/drawMap';
 import type { Palette } from '../render/drawMap';
 import {
@@ -20,6 +21,10 @@ interface Props {
   onSelect: (id: number | null) => void;
   /** Redraw the map at most this often while nothing on it is moved by the player (0: every frame). */
   drawEveryMs?: number;
+  /** Current simulation speed tier (used by the 3D view for interpolation/snapping and throttling). */
+  speed?: Speed;
+  /** Whether the simulation is actively running (paused freezes 3D ambient animations). */
+  running?: boolean;
   children?: ReactNode;
 }
 
@@ -37,7 +42,16 @@ const NOTICE_MS = 5000;
  * Wheel or pinch to zoom, drag to pan, click an agent to inspect it, click the minimap to jump.
  * Supports an opt-in lazy-loaded 3D terrain diorama via the top-right 2D | 3D toggle.
  */
-export function MapCanvas({ simRef, selectedId, viewFleet = null, onSelect, drawEveryMs = 0, children }: Props) {
+export function MapCanvas({
+  simRef,
+  selectedId,
+  viewFleet = null,
+  onSelect,
+  drawEveryMs = 0,
+  speed = 1,
+  running = false,
+  children,
+}: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const host3dRef = useRef<HTMLDivElement>(null);
   const sizeRef = useRef({ w: 800, h: 509 });
@@ -49,6 +63,10 @@ export function MapCanvas({ simRef, selectedId, viewFleet = null, onSelect, draw
   viewRef.current = viewFleet;
   const drawEveryRef = useRef(drawEveryMs);
   drawEveryRef.current = drawEveryMs;
+  const speedRef = useRef<Speed>(speed);
+  speedRef.current = speed;
+  const runningRef = useRef(running);
+  runningRef.current = running;
   const [follow, setFollow] = useState(false);
   const followRef = useRef(follow);
   followRef.current = follow;
@@ -214,7 +232,9 @@ export function MapCanvas({ simRef, selectedId, viewFleet = null, onSelect, draw
         container: host,
         simRef,
         viewFleetRef: viewRef,
-        drawEveryMsRef: drawEveryRef,
+        selectedIdRef: selRef,
+        speedRef,
+        runningRef,
         initialCamera2D: camRef.current,
         onResize: (w, h) => {
           sizeRef.current = { w, h };

@@ -1,0 +1,312 @@
+import { DIRS, TPS } from '../sim';
+import type { Agent, Role, Sim } from '../sim';
+import type { Speed } from '../game/frame';
+
+export const MAX_DRAW_MS = 100;
+const TAU = Math.PI * 2;
+const DEFAULT_HAULER_RADIUS = 0.34;
+const BLOCKED_THRESHOLD = 8;
+
+/** Palette tokens required to color 3D Agents, payloads, and ground status rings. */
+export interface AgentPalette {
+  scout: string;
+  hauler: string;
+  beacon: string;
+  digger: string;
+  guard: string;
+  ore: string;
+  rubble: string;
+  danger: string;
+  lead: string;
+  fleetB: string;
+  types: string[];
+}
+
+export interface AgentMirrorUpdateOptions {
+  /** Frame delta time in milliseconds. */
+  dtMs: number;
+  speed: Speed;
+  running: boolean;
+  viewFleet: number | null;
+}
+
+/** Pooled per-Agent 3D pose & visual state record (mutated in place to avoid hot-loop allocations). */
+export interface ProjectedAgent {
+  id: number;
+  role: Role;
+  fleet: number;
+  opponent: boolean;
+  /** World X on the centered 3D ground plane. */
+  wx: number;
+  /** World Z on the centered 3D ground plane. */
+  wz: number;
+  /** Y-axis rotation in radians (+X east = 0, +Z south = -PI/2). */
+  yaw: number;
+  /** Radial scale factor for Haulers (gene-scaled or default 0.34). */
+  radiusScale: number;
+  /** Primary body color CSS hex string. */
+  color: string;
+  carryingOre: boolean;
+  carryingRubble: boolean;
+  plantedBeacon: boolean;
+  fleetRing: boolean;
+  blockedRing: boolean;
+}
+
+export interface AgentFrameSnapshot {
+  /** Reusable pool of visible projected agents (valid indices: 0 .. count - 1). */
+  agents: readonly ProjectedAgent[];
+  count: number;
+  /** Ambient animation clock in seconds (rotates planted Beacon halos; freezes when paused). */
+  ambientTime: number;
+  /** Number of live agent entries currently stored in the Read-Only Mirror. */
+  mirrorSize: number;
+}
+
+interface MirrorEntry {
+  prevX: number;
+  prevY: number;
+  currX: number;
+  currY: number;
+  prevYaw: number;
+  currYaw: number;
+  seenTick: number;
+}
+
+/** Returns true for fast speeds (64x, Max) that snap Agent poses and throttle redraws. */
+export function isSnappedSpeed(speed: Speed): boolean {
+  return speed === 64 || speed === 'max';
+}
+
+/** Convert a Sim 8-way heading index into a Three.js Y-rotation angle (+X east = 0, +Z south = -PI/2). */
+export function headingToYaw(heading: number): number {
+  const dir = DIRS[heading];
+  if (!dir) return 0;
+  return Math.atan2(-dir[1], dir[0]);
+}
+
+/** Shortest-arc angular interpolation from angle `a` to angle `b` by factor `t` in [0, 1]. */
+export function lerpAngle(a: number, b: number, t: number): number {
+  let diff = (b - a) % TAU;
+  if (diff > Math.PI) diff -= TAU;
+  if (diff < -Math.PI) diff += TAU;
+  return a + diff * t;
+}
+
+function haulerColor(a: Agent, p: AgentPalette): string {
+  if (a.gene !== null && p.types[a.gene]) return p.types[a.gene];
+  return a.lead && !a.carry ? p.lead : p.hauler;
+}
+
+function bodyColor(a: Agent, opponent: boolean, p: AgentPalette): string {
+  if (opponent) return p.danger;
+  if (a.role === 'hauler') return haulerColor(a, p);
+  return p[a.role];
+}
+
+function haulerRadiusScale(a: Agent): number {
+  return a.role === 'hauler' && a.gene !== null ? 0.26 + 0.05 * a.gene : DEFAULT_HAULER_RADIUS;
+}
+
+/**
+ * Strictly Read-Only Mirror of Sim Agents for 3D rendering.
+ * Never mutates `Sim` or any `Agent` field (including `a.rx` / `a.ry`).
+ */
+export class AgentMirror3D {
+  private sim: Sim | null = null;
+  private lastTick = -1;
+  private tickElapsedMs = 0;
+  private ambientTime = 0;
+  private entries = new Map<number, MirrorEntry>();
+  private pool: ProjectedAgent[] = [];
+
+  reset(): void {
+    this.sim = null;
+    this.lastTick = -1;
+    this.tickElapsedMs = 0;
+    this.ambientTime = 0;
+    this.entries.clear();
+  }
+
+  private syncTick(s: Sim, resetAll: boolean): void {
+    if (resetAll) {
+      this.entries.clear();
+      this.tickElapsedMs = 0;
+      this.ambientTime = 0;
+    } else {
+      this.tickElapsedMs = 0;
+    }
+    this.sim = s;
+    this.lastTick = s.tick;
+
+    const tick = s.tick;
+    for (let i = 0; i < s.agents.length; i++) {
+      const a = s.agents[i];
+      const yaw = headingToYaw(a.heading);
+      const existing = this.entries.get(a.id);
+      if (existing) {
+        existing.prevX = existing.currX;
+        existing.prevY = existing.currY;
+        existing.prevYaw = existing.currYaw;
+        existing.currX = a.x;
+        existing.currY = a.y;
+        existing.currYaw = yaw;
+        existing.seenTick = tick;
+      } else {
+        this.entries.set(a.id, {
+          prevX: a.x,
+          prevY: a.y,
+          currX: a.x,
+          currY: a.y,
+          prevYaw: yaw,
+          currYaw: yaw,
+          seenTick: tick,
+        });
+      }
+    }
+
+    if (!resetAll && this.entries.size > s.agents.length) {
+      for (const [id, entry] of this.entries) {
+        if (entry.seenTick !== tick) {
+          this.entries.delete(id);
+        }
+      }
+    }
+  }
+
+  update(s: Sim, palette: AgentPalette, options: AgentMirrorUpdateOptions): AgentFrameSnapshot {
+    const { dtMs, speed, running, viewFleet } = options;
+    const simChanged = s !== this.sim;
+    if (simChanged) {
+      this.syncTick(s, true);
+    } else if (s.tick !== this.lastTick) {
+      this.syncTick(s, false);
+    }
+
+    const active = running && !s.over;
+    const safeDtMs = Math.max(0, dtMs);
+
+    let alpha = 1;
+    if (speed === 64 || speed === 'max') {
+      alpha = 1;
+      if (active) {
+        this.ambientTime += safeDtMs / 1000;
+      }
+    } else {
+      const tickDurationMs = 1000 / (TPS * speed);
+      if (active) {
+        this.tickElapsedMs = Math.min(tickDurationMs, this.tickElapsedMs + safeDtMs);
+        this.ambientTime += safeDtMs / 1000;
+      }
+      alpha = tickDurationMs > 0 ? Math.min(1, this.tickElapsedMs / tickDurationMs) : 1;
+    }
+
+    const vf = viewFleet != null && viewFleet >= 0 && viewFleet < s.fleets.length ? viewFleet : null;
+    const seen = vf == null ? s.shown : s.fleets[vf].seen;
+    const halfW = s.grid.w / 2;
+    const halfH = s.grid.h / 2;
+    const w = s.grid.w;
+
+    let count = 0;
+    for (let i = 0; i < s.agents.length; i++) {
+      const a = s.agents[i];
+      const opponent = Boolean(s.fleets[a.fleet]?.opponent);
+      const cellIdx = a.y * w + a.x;
+
+      if (opponent) {
+        if (!seen[cellIdx]) continue;
+      } else if (vf != null && a.fleet !== vf && !seen[cellIdx]) {
+        continue;
+      }
+
+      const entry = this.entries.get(a.id);
+      const gx = entry ? entry.prevX + (entry.currX - entry.prevX) * alpha : a.x;
+      const gy = entry ? entry.prevY + (entry.currY - entry.prevY) * alpha : a.y;
+      const yaw = entry ? lerpAngle(entry.prevYaw, entry.currYaw, alpha) : headingToYaw(a.heading);
+
+      let slot = this.pool[count];
+      if (!slot) {
+        slot = {
+          id: 0,
+          role: 'hauler',
+          fleet: 0,
+          opponent: false,
+          wx: 0,
+          wz: 0,
+          yaw: 0,
+          radiusScale: DEFAULT_HAULER_RADIUS,
+          color: palette.hauler,
+          carryingOre: false,
+          carryingRubble: false,
+          plantedBeacon: false,
+          fleetRing: false,
+          blockedRing: false,
+        };
+        this.pool.push(slot);
+      }
+
+      slot.id = a.id;
+      slot.role = a.role;
+      slot.fleet = a.fleet;
+      slot.opponent = opponent;
+      slot.wx = gx + 0.5 - halfW;
+      slot.wz = gy + 0.5 - halfH;
+      slot.yaw = yaw;
+      slot.radiusScale = haulerRadiusScale(a);
+      slot.color = bodyColor(a, opponent, palette);
+      slot.carryingOre = a.carry > 0;
+      slot.carryingRubble = a.load > 0;
+      slot.plantedBeacon = a.role === 'beacon' && a.state === 'planted';
+      slot.fleetRing = !opponent && a.fleet > 0;
+      slot.blockedRing = !opponent && a.blocked >= BLOCKED_THRESHOLD;
+      count++;
+    }
+
+    return {
+      agents: this.pool,
+      count,
+      ambientTime: this.ambientTime,
+      mirrorSize: this.entries.size,
+    };
+  }
+}
+
+/**
+ * Redraw throttle for the 3D loop: at 64x and Max (while running), limits redraws to MAX_DRAW_MS
+ * unless the camera, selection, View Fleet, or Sim identity changed.
+ */
+export class FrameThrottle3D {
+  private lastDrawAt = -Infinity;
+  private lastSim: Sim | null = null;
+  private lastViewFleet: number | null = null;
+  private lastSelectedId: number | null = null;
+
+  shouldDraw(
+    nowMs: number,
+    speed: Speed,
+    running: boolean,
+    sim: Sim,
+    viewFleet: number | null,
+    selectedId: number | null,
+    cameraDirty: boolean,
+  ): boolean {
+    if (!running || !isSnappedSpeed(speed)) return true;
+    if (cameraDirty) return true;
+    if (sim !== this.lastSim || viewFleet !== this.lastViewFleet || selectedId !== this.lastSelectedId) {
+      return true;
+    }
+    return nowMs - this.lastDrawAt >= MAX_DRAW_MS;
+  }
+
+  markDrawn(nowMs: number, sim: Sim, viewFleet: number | null, selectedId: number | null): void {
+    this.lastDrawAt = nowMs;
+    this.lastSim = sim;
+    this.lastViewFleet = viewFleet;
+    this.lastSelectedId = selectedId;
+  }
+
+  reset(): void {
+    this.lastDrawAt = -Infinity;
+    this.lastSim = null;
+  }
+}
