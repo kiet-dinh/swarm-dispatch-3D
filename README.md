@@ -140,6 +140,7 @@ src/
     lessons*.slow.test.ts  each mission's lesson over many seeds
   game/           useGame (the React hook that owns the sim loop and settings), storage, formatting
   render/         canvas drawing (drawMap), camera math, cached terrain layer and minimap
+  render3d/       lazy-loaded Three.js 3D diorama: terrain/visibility cache, read-only agent mirror, world layers, 2D HUD overlay & billboard labels
   components/     the UI: mission bar, HUD, map, legend, settings panels, chatter log, Introduction, run report, charts
 studies/          slow balance studies, run on demand (not part of npm test)
 docs/             the ontology, design notes per mission, balance studies, the lesson evidence table
@@ -157,13 +158,13 @@ scripts/ship.mjs  push, open a PR and label it for CI to merge
 
 **From settings to a run.** The panels edit `Settings`; `withDefaults` merges them over the mission's defaults into a `Config`, and `createSim(level, config, seed)` builds the run. Changing rules before Start rebuilds the run from its seed, so the run report can replay the same map and dice with one rule changed (`variantsFor` in report.ts) and check the mission's claim (`judge` in lessons.ts). The report's replays run as jobs (`src/sim/jobs.ts`) on plain data, a `RunBase` of the mission's id, each fleet's opening rules and the seed, so they can run in Web Workers: `src/game/replayPool.ts` runs up to four at once, one fewer than the computer's cores, and falls back to the page, one replay per browser task, where workers are unavailable.
 
-**Rendering.** `useGame` steps the sim on animation frames through `runFrame` (`src/game/frame.ts`): at the chosen speed, or at Max for as long as an 8 ms budget allows, never more than that budget a frame. It re-renders the panels a few times a second. At Max the map redraws about ten times a second, or at once when the player pans, zooms or picks an agent. `MapCanvas` draws through `drawMap`, which caches the terrain layer and redraws it only when `s.terrainV` changes.
+**Rendering.** `useGame` steps the sim on animation frames through `runFrame` (`src/game/frame.ts`): at the chosen speed, or at Max for as long as an 8 ms budget allows, never more than that budget a frame. It re-renders the panels a few times a second. At Max the map redraws about ten times a second, or at once when the player pans, zooms or picks an agent. `MapCanvas` draws through `drawMap`, which caches the terrain layer and redraws it only when `s.terrainV` changes. Switching to **3D** lazy-loads `src/render3d/map3d.ts` (Three.js diorama driven from a strictly read-only mirror of the `Sim`), layered with a 2D HUD overlay (projected frustum minimap with click-to-jump and bottom storm clock bar) and zoomed-in billboard labels.
 
 The tests assert each mission's lesson over many seeds (for example, Stubborn deadlocks in The Gap and Priority wins), so a change that breaks what a mission teaches fails `npm test`. Balance claims are checked over many seeds and on the mission's own seed (`levelSeed`), never on one run.
 
 ## Stack
 
-Vite, React, TypeScript and Vitest. Fonts are self-hosted through Fontsource.
+Vite, React, TypeScript, Three.js (lazy-loaded 3D view) and Vitest. Fonts are self-hosted through Fontsource.
 
 ## License
 
