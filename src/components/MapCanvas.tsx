@@ -67,6 +67,8 @@ export function MapCanvas({
   speedRef.current = speed;
   const runningRef = useRef(running);
   runningRef.current = running;
+  const onSelectRef = useRef(onSelect);
+  onSelectRef.current = onSelect;
   const [follow, setFollow] = useState(false);
   const followRef = useRef(follow);
   followRef.current = follow;
@@ -233,6 +235,7 @@ export function MapCanvas({
         simRef,
         viewFleetRef: viewRef,
         selectedIdRef: selRef,
+        followRef,
         speedRef,
         runningRef,
         initialCamera2D: camRef.current,
@@ -243,10 +246,13 @@ export function MapCanvas({
           setZoom((z) => (Math.abs(z - nextZoom) > 0.01 ? nextZoom : z));
           setIsFit3d(isFit);
         },
-        onSimReset: () => {
+        onSelect: (id) => {
+          onSelectRef.current(id);
+        },
+        onCancelFollow: () => {
           setFollow(false);
         },
-        onMinimapJump: () => {
+        onSimReset: () => {
           setFollow(false);
         },
         onFallback: (reason) => {
