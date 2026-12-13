@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { MutableRefObject, PointerEvent, ReactNode } from 'react';
 import type { Sim } from '../sim';
 import { TerrainLayer, drawMap, readPalette } from '../render/drawMap';
@@ -7,6 +7,10 @@ import {
   centerOn, clampCamera, fitCamera, maxZoom, minimapRect, toView, toWorld, zoomAt,
 } from '../render/camera';
 import type { Camera } from '../render/camera';
+import type { Map3DHandle, Map3DOptions } from '../render3d/map3d';
+
+type ViewMode = '2d' | '3d';
+type Map3DModule = { mountMap3D: (options: Map3DOptions) => Map3DHandle };
 
 interface Props {
   simRef: MutableRefObject<Sim | null>;
@@ -25,15 +29,20 @@ const DRAG_PX = 4;
 const STEP = 1.5;
 /** Zoom that Follow jumps to when the whole map is showing. */
 const FOLLOW_ZOOM = 2.5;
+/** How long a non-blocking WebGL fallback notice stays visible. */
+const NOTICE_MS = 5000;
 
 /**
  * The field map. Draws every animation frame from the live sim, independent of React renders.
  * Wheel or pinch to zoom, drag to pan, click an agent to inspect it, click the minimap to jump.
+ * Supports an opt-in lazy-loaded 3D terrain diorama via the top-right 2D | 3D toggle.
  */
 export function MapCanvas({ simRef, selectedId, viewFleet = null, onSelect, drawEveryMs = 0, children }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const host3dRef = useRef<HTMLDivElement>(null);
   const sizeRef = useRef({ w: 800, h: 509 });
   const camRef = useRef<Camera>(fitCamera());
+  const lastSimRef = useRef<Sim | null>(null);
   const selRef = useRef(selectedId);
   selRef.current = selectedId;
   const viewRef = useRef(viewFleet);
@@ -44,28 +53,84 @@ export function MapCanvas({ simRef, selectedId, viewFleet = null, onSelect, draw
   const followRef = useRef(follow);
   followRef.current = follow;
   const [zoom, setZoom] = useState(1);
+  const [isFit3d, setIsFit3d] = useState(true);
+  const [mode, setMode] = useState<ViewMode>('2d');
+  const [loading3d, setLoading3d] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const mod3dRef = useRef<Map3DModule | null>(null);
+  const map3dRef = useRef<Map3DHandle | null>(null);
+  const loadTokenRef = useRef(0);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const grid = () => simRef.current!.grid;
 
-  /** Every camera change goes through here, so clamping, touch behavior and the zoom readout stay in step. */
-  const setCam = (cam: Camera) => {
+  const showNotice = useCallback((msg: string) => {
+    setNotice(msg);
+    if (noticeTimerRef.current != null) clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = setTimeout(() => {
+      setNotice(null);
+      noticeTimerRef.current = null;
+    }, NOTICE_MS);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current != null) clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
+
+  /** Every 2D camera change goes through here, so clamping, touch behavior and the zoom readout stay in step. */
+  const setCam = useCallback((cam: Camera) => {
     const { w, h } = sizeRef.current;
-    const next = clampCamera(cam, w, h, grid());
+    const next = clampCamera(cam, w, h, simRef.current!.grid);
     camRef.current = next;
     // At full view, let a one-finger swipe scroll the page; once zoomed in, the map owns the gesture.
     if (canvasRef.current) canvasRef.current.style.touchAction = next.zoom > 1.01 ? 'none' : 'pan-y';
     setZoom((z) => (Math.abs(z - next.zoom) > 0.01 ? next.zoom : z));
-  };
+  }, [simRef]);
+
+  const switchMode = useCallback((next: ViewMode) => {
+    if (next === '2d') {
+      loadTokenRef.current++;
+      setLoading3d(false);
+      setMode('2d');
+      return;
+    }
+    if (mode === '3d' || loading3d) return;
+    setNotice(null);
+    if (mod3dRef.current) {
+      setMode('3d');
+      return;
+    }
+    const token = ++loadTokenRef.current;
+    setLoading3d(true);
+    import('../render3d/map3d')
+      .then((mod) => {
+        if (loadTokenRef.current !== token) return;
+        mod3dRef.current = mod;
+        setLoading3d(false);
+        setMode('3d');
+      })
+      .catch(() => {
+        if (loadTokenRef.current !== token) return;
+        setLoading3d(false);
+        setMode('2d');
+        showNotice('3D view could not be loaded — staying in 2D.');
+      });
+  }, [mode, loading3d, showNotice]);
+
+  // ---- 2D canvas render loop (active only in 2D mode)
 
   useEffect(() => {
+    if (mode !== '2d') return;
     const canvas = canvasRef.current!;
     const ctx = canvas.getContext('2d')!;
     const terrain = new TerrainLayer();
     let palette: Palette = readPalette(canvas);
-    let lastSim: Sim | null = null;
 
     const resize = () => {
-      const g = grid();
+      const g = simRef.current!.grid;
       const w = canvas.parentElement!.clientWidth || 800;
       const h = (w * g.h) / g.w;
       const dpr = window.devicePixelRatio || 1;
@@ -86,11 +151,12 @@ export function MapCanvas({ simRef, selectedId, viewFleet = null, onSelect, draw
     let drawn: { at: number; cam: Camera | null; sel: number | null; view: number | null } = { at: -Infinity, cam: null, sel: null, view: null };
     const frame = () => {
       const s = simRef.current!;
-      if (s !== lastSim) {
+      if (s !== lastSimRef.current) {
         // A new mission or a reset shows the whole map again. A rules change before the start
         // also rebuilds the run, but the view stays where the player left it.
-        const sameStart = lastSim && lastSim.level === s.level && lastSim.tick === 0 && s.tick === 0;
-        lastSim = s;
+        const prev = lastSimRef.current;
+        const sameStart = prev && prev.level === s.level && prev.tick === 0 && s.tick === 0;
+        lastSimRef.current = s;
         if (!sameStart) {
           camRef.current = fitCamera();
           setFollow(false);
@@ -123,7 +189,7 @@ export function MapCanvas({ simRef, selectedId, viewFleet = null, onSelect, draw
       const r = canvas.getBoundingClientRect();
       const { w, h } = sizeRef.current;
       const factor = Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0015));
-      setCam(zoomAt(camRef.current, factor, e.clientX - r.left, e.clientY - r.top, w, h, grid()));
+      setCam(zoomAt(camRef.current, factor, e.clientX - r.left, e.clientY - r.top, w, h, simRef.current!.grid));
     };
     canvas.addEventListener('wheel', onWheel, { passive: false });
 
@@ -132,9 +198,66 @@ export function MapCanvas({ simRef, selectedId, viewFleet = null, onSelect, draw
       ro.disconnect();
       canvas.removeEventListener('wheel', onWheel);
     };
-  }, [simRef]);
+  }, [mode, simRef, setCam]);
 
-  // ---- pointer gestures: drag to pan, pinch to zoom, click to select
+  // ---- 3D WebGL lifecycle (active only in 3D mode, lazy-loaded)
+
+  useEffect(() => {
+    if (mode !== '3d') return;
+    const mod = mod3dRef.current;
+    const host = host3dRef.current;
+    if (!mod || !host) return;
+
+    let handle: Map3DHandle;
+    try {
+      handle = mod.mountMap3D({
+        container: host,
+        simRef,
+        viewFleetRef: viewRef,
+        drawEveryMsRef: drawEveryRef,
+        initialCamera2D: camRef.current,
+        onResize: (w, h) => {
+          sizeRef.current = { w, h };
+        },
+        onZoomChange: (nextZoom, isFit) => {
+          setZoom((z) => (Math.abs(z - nextZoom) > 0.01 ? nextZoom : z));
+          setIsFit3d(isFit);
+        },
+        onSimReset: () => {
+          setFollow(false);
+        },
+        onFallback: (reason) => {
+          showNotice(reason);
+          setMode('2d');
+        },
+      });
+    } catch {
+      showNotice('WebGL is unavailable — switched back to 2D.');
+      setMode('2d');
+      return;
+    }
+
+    map3dRef.current = handle;
+
+    return () => {
+      // Sync 3D center and approximate zoom back to 2D before disposing WebGL resources.
+      try {
+        const synced = handle.getCamera2D();
+        const s = simRef.current;
+        if (s) {
+          lastSimRef.current = s;
+          const { w, h } = sizeRef.current;
+          camRef.current = clampCamera(synced, w, h, s.grid);
+        }
+      } catch {
+        // Ignore if context was already lost.
+      }
+      handle.dispose();
+      map3dRef.current = null;
+    };
+  }, [mode, simRef, showNotice]);
+
+  // ---- pointer gestures (2D mode): drag to pan, pinch to zoom, click to select
 
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const gesture = useRef({ startX: 0, startY: 0, dragged: false, pinchDist: 0 });
@@ -217,42 +340,86 @@ export function MapCanvas({ simRef, selectedId, viewFleet = null, onSelect, draw
   // ---- buttons
 
   const zoomBy = (factor: number) => {
+    if (mode === '3d') {
+      map3dRef.current?.zoomBy(factor);
+      return;
+    }
     const { w, h } = sizeRef.current;
     setCam(zoomAt(camRef.current, factor, w / 2, h / 2, w, h, grid()));
+  };
+
+  const handleFit = () => {
+    setFollow(false);
+    if (mode === '3d') {
+      map3dRef.current?.fit();
+      return;
+    }
+    setCam(fitCamera());
   };
 
   const toggleFollow = () => {
     const next = !follow;
     setFollow(next);
-    if (next && camRef.current.zoom < FOLLOW_ZOOM) {
+    if (next && mode === '2d' && camRef.current.zoom < FOLLOW_ZOOM) {
       const { w } = sizeRef.current;
       setCam({ ...camRef.current, zoom: Math.min(FOLLOW_ZOOM, maxZoom(w, grid())) });
     }
   };
 
   const atMax = zoom >= maxZoom(sizeRef.current.w, grid()) - 0.01;
+  const fitDisabled = mode === '3d' ? isFit3d : zoom <= 1.01;
 
   return (
     <div className="canvas-wrap">
-      <canvas
-        ref={canvasRef}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        onPointerCancel={onPointerUp}
-        aria-label="Simulation map. Click an agent to inspect it. Scroll or pinch to zoom, drag to pan."
-      />
-      <div className="camctl" role="group" aria-label="Map view">
-        <button type="button" onClick={() => zoomBy(STEP)} disabled={atMax} aria-label="Zoom in">+</button>
-        <button type="button" onClick={() => zoomBy(1 / STEP)} disabled={zoom <= 1.01} aria-label="Zoom out">−</button>
-        <button type="button" onClick={() => { setFollow(false); setCam(fitCamera()); }} disabled={zoom <= 1.01}>
-          Fit
-        </button>
-        {selectedId != null && (
-          <button type="button" onClick={toggleFollow} aria-pressed={follow}>
-            Follow
+      {mode === '2d' ? (
+        <canvas
+          ref={canvasRef}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
+          aria-label="Simulation map. Click an agent to inspect it. Scroll or pinch to zoom, drag to pan."
+        />
+      ) : (
+        <div ref={host3dRef} className="map3d-host" />
+      )}
+      {notice && (
+        <div className="map-notice" role="status" aria-live="polite">
+          {notice}
+        </div>
+      )}
+      <div className="camctl-bar">
+        <div className="camctl" role="group" aria-label="View dimension">
+          <button
+            type="button"
+            aria-pressed={mode === '2d'}
+            onClick={() => switchMode('2d')}
+          >
+            2D
           </button>
-        )}
+          <button
+            type="button"
+            aria-pressed={mode === '3d'}
+            aria-busy={loading3d}
+            disabled={loading3d}
+            className={loading3d ? 'loading' : undefined}
+            onClick={() => switchMode('3d')}
+          >
+            {loading3d ? '3D…' : '3D'}
+          </button>
+        </div>
+        <div className="camctl" role="group" aria-label="Map view">
+          <button type="button" onClick={() => zoomBy(STEP)} disabled={atMax} aria-label="Zoom in">+</button>
+          <button type="button" onClick={() => zoomBy(1 / STEP)} disabled={zoom <= 1.01} aria-label="Zoom out">−</button>
+          <button type="button" onClick={handleFit} disabled={fitDisabled}>
+            Fit
+          </button>
+          {selectedId != null && (
+            <button type="button" onClick={toggleFollow} aria-pressed={follow}>
+              Follow
+            </button>
+          )}
+        </div>
       </div>
       {children}
     </div>
