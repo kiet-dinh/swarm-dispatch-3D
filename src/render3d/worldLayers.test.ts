@@ -1,0 +1,597 @@
+import { describe, expect, it } from 'vitest';
+import { LEVELS, PING_TICKS, createSim, levelSeed, reach, step, withDefaults } from '../sim';
+import { cellToWorld } from './sceneController';
+import { SCENT_COLOR_DANGER, SCENT_COLOR_FLEET_B, SCENT_COLOR_TRAIL, WorldLayers3D } from './worldLayers';
+import type { WorldLayersPalette } from './worldLayers';
+
+const PALETTE: WorldLayersPalette = {
+  ink: '#dbe6ea',
+  trail: '#2fd6b8',
+  fleetB: '#9be26b',
+  danger: '#ff6464',
+  radio: '#c792ff',
+  ore: '#e5803c',
+  beacon: '#f78fb3',
+};
+
+function levelById(id: string) {
+  const idx = LEVELS.findIndex((l) => l.id === id);
+  if (idx < 0) throw new Error(`Unknown level: ${id}`);
+  return { level: LEVELS[idx], idx };
+}
+
+describe('WorldLayers3D — Signals, Stigmergy, Ore deposits & Base markers', () => {
+  it('projects Fleet scent trail Signals with 2D color/intensity scaling and strict View Fleet Visibility', () => {
+    const { level, idx } = levelById('contested-ground');
+    const sim = createSim(level, withDefaults(level), levelSeed(idx));
+    const playerFleet = sim.fleets[0];
+    const rivalFleet = sim.fleets.find((f) => f.opponent)!;
+
+    // Pick a seen open cell for Fleet 0 and an unseen open cell for both fleets.
+    let seenOpen = -1;
+    let unseenOpen = -1;
+    for (let i = 0; i < sim.grid.size; i++) {
+      if (sim.rock[i]) continue;
+      if (seenOpen < 0 && playerFleet.seen[i] && !rivalFleet.seen[i]) seenOpen = i;
+      if (unseenOpen < 0 && !sim.shown[i]) unseenOpen = i;
+      if (seenOpen >= 0 && unseenOpen >= 0) break;
+    }
+    expect(seenOpen).toBeGreaterThanOrEqual(0);
+    expect(unseenOpen).toBeGreaterThanOrEqual(0);
+
+    // Seed scent Signal values directly on the test Sim (player strong + below-threshold + unseen, rival on seen cell).
+    playerFleet.ph[seenOpen] = 2.0; // alpha = min(0.75, 0.12 + 2/4) = 0.62
+    playerFleet.ph[unseenOpen] = 4.0; // unseen -> must never be projected
+    rivalFleet.ph[seenOpen] = 1.0; // alpha = min(0.75, 0.12 + 1/4) = 0.37
+
+    const layers = new WorldLayers3D();
+
+    // All-fleets view: both fleets emit on seenOpen, neither emits on unseenOpen.
+    const allSnap = layers.update(sim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: null,
+      cellPx: 12,
+    });
+
+    const seenX = seenOpen % sim.grid.w;
+    const seenY = Math.floor(seenOpen / sim.grid.w);
+    const expectedWorld = cellToWorld(seenX + 0.5, seenY + 0.5, sim.grid);
+    const unseenX = unseenOpen % sim.grid.w;
+    const unseenY = Math.floor(unseenOpen / sim.grid.w);
+    const unseenWorld = cellToWorld(unseenX + 0.5, unseenY + 0.5, sim.grid);
+
+    const allCells: Array<{ wx: number; wz: number; alpha: number; colorSlot: number }> = [];
+    for (let k = 0; k < allSnap.scentCount; k++) {
+      const o = k * 4;
+      allCells.push({
+        wx: allSnap.scentData[o],
+        wz: allSnap.scentData[o + 1],
+        alpha: allSnap.scentData[o + 2],
+        colorSlot: allSnap.scentData[o + 3],
+      });
+    }
+
+    const playerHit = allCells.find(
+      (c) => Math.abs(c.wx - expectedWorld.x) < 1e-4 && Math.abs(c.wz - expectedWorld.z) < 1e-4 && c.colorSlot === SCENT_COLOR_TRAIL,
+    );
+    const rivalHit = allCells.find(
+      (c) => Math.abs(c.wx - expectedWorld.x) < 1e-4 && Math.abs(c.wz - expectedWorld.z) < 1e-4 && c.colorSlot === SCENT_COLOR_DANGER,
+    );
+    const unseenHit = allCells.find(
+      (c) => Math.abs(c.wx - unseenWorld.x) < 1e-4 && Math.abs(c.wz - unseenWorld.z) < 1e-4,
+    );
+
+    expect(playerHit).toBeDefined();
+    expect(playerHit!.alpha).toBeCloseTo(0.62, 5);
+    expect(rivalHit).toBeDefined();
+    expect(rivalHit!.alpha).toBeCloseTo(0.37, 5);
+    expect(unseenHit).toBeUndefined();
+
+    // View Fleet = 0: only Fleet 0 scent is emitted; Rival scent is excluded.
+    const f0Snap = layers.update(sim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: 0,
+      cellPx: 12,
+    });
+    for (let k = 0; k < f0Snap.scentCount; k++) {
+      expect(f0Snap.scentData[k * 4 + 3]).toBe(SCENT_COLOR_TRAIL);
+    }
+
+    // View Fleet = rival: rival has NOT seen `seenOpen`, so zero scent at `seenOpen`.
+    const rivalSnap = layers.update(sim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: rivalFleet.id,
+      cellPx: 12,
+    });
+    for (let k = 0; k < rivalSnap.scentCount; k++) {
+      const wx = rivalSnap.scentData[k * 4];
+      const wz = rivalSnap.scentData[k * 4 + 1];
+      expect(Math.abs(wx - expectedWorld.x) < 1e-4 && Math.abs(wz - expectedWorld.z) < 1e-4).toBe(false);
+    }
+  });
+
+  it('uses Fleet B color for allied Fleet B scent Signals and projects worn path Stigmergy on Rubble maps', () => {
+    // Allied Fleet B scent color on a multi-fleet level.
+    const multiIdx = LEVELS.findIndex((l) => l.fleets && l.fleets.some((f) => !f.opponent));
+    expect(multiIdx).toBeGreaterThanOrEqual(0);
+    const multiSim = createSim(LEVELS[multiIdx], withDefaults(LEVELS[multiIdx]), levelSeed(multiIdx));
+    const fleetB = multiSim.fleets[1];
+    const fbCell = multiSim.grid.idx(fleetB.base.x, fleetB.base.y);
+    fleetB.ph[fbCell] = 3.0; // alpha = min(0.75, 0.12 + 0.75) = 0.75
+
+    const layers = new WorldLayers3D();
+    const multiSnap = layers.update(multiSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: fleetB.id,
+      cellPx: 12,
+    });
+    const fbWorld = cellToWorld(fleetB.base.x + 0.5, fleetB.base.y + 0.5, multiSim.grid);
+    let foundFleetB = false;
+    for (let k = 0; k < multiSnap.scentCount; k++) {
+      const o = k * 4;
+      if (Math.abs(multiSnap.scentData[o] - fbWorld.x) < 1e-4 && Math.abs(multiSnap.scentData[o + 1] - fbWorld.z) < 1e-4) {
+        expect(multiSnap.scentData[o + 2]).toBeCloseTo(0.75, 5);
+        expect(multiSnap.scentData[o + 3]).toBe(SCENT_COLOR_FLEET_B);
+        foundFleetB = true;
+      }
+    }
+    expect(foundFleetB).toBe(true);
+
+    // Worn paths (Stigmergy) on Shifting Ground (hasRubble = true).
+    const { level: sgLevel, idx: sgIdx } = levelById('shifting-ground');
+    const sgSim = createSim(sgLevel, withDefaults(sgLevel), levelSeed(sgIdx));
+    expect(sgSim.hasRubble).toBe(true);
+
+    // Step a few ticks and also seed explicit wear values (seen above threshold, below threshold, unseen).
+    for (let t = 0; t < 5; t++) step(sgSim);
+    let seenOpen = -1;
+    let belowThresh = -1;
+    let unseenOpen = -1;
+    for (let i = 0; i < sgSim.grid.size; i++) {
+      if (sgSim.rock[i]) continue;
+      if (seenOpen < 0 && sgSim.shown[i]) seenOpen = i;
+      else if (belowThresh < 0 && sgSim.shown[i] && i !== seenOpen) belowThresh = i;
+      else if (unseenOpen < 0 && !sgSim.shown[i]) unseenOpen = i;
+    }
+    sgSim.wear[seenOpen] = 6.0; // alpha = min(0.7, 6/12) = 0.5
+    sgSim.wear[belowThresh] = 0.49; // < 0.5 -> excluded
+    if (unseenOpen >= 0) sgSim.wear[unseenOpen] = 10.0; // unseen -> excluded
+
+    const sgSnap = layers.update(sgSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: null,
+      cellPx: 12,
+    });
+
+    const seenPos = cellToWorld((seenOpen % sgSim.grid.w) + 0.5, Math.floor(seenOpen / sgSim.grid.w) + 0.5, sgSim.grid);
+    const belowPos = cellToWorld((belowThresh % sgSim.grid.w) + 0.5, Math.floor(belowThresh / sgSim.grid.w) + 0.5, sgSim.grid);
+    let hitSeenAlpha = -1;
+    let hitBelow = false;
+    for (let k = 0; k < sgSnap.wearCount; k++) {
+      const o = k * 3;
+      const wx = sgSnap.wearData[o];
+      const wz = sgSnap.wearData[o + 1];
+      if (Math.abs(wx - seenPos.x) < 1e-4 && Math.abs(wz - seenPos.z) < 1e-4) hitSeenAlpha = sgSnap.wearData[o + 2];
+      if (Math.abs(wx - belowPos.x) < 1e-4 && Math.abs(wz - belowPos.z) < 1e-4) hitBelow = true;
+    }
+    expect(hitSeenAlpha).toBeCloseTo(0.5, 5);
+    expect(hitBelow).toBe(false);
+  });
+
+  it('projects survey grid markers only when zoomed in past the detail threshold', () => {
+    const { level, idx } = levelById('first-light');
+    const sim = createSim(level, withDefaults(level), levelSeed(idx));
+    const layers = new WorldLayers3D();
+
+    const zoomedOut = layers.update(sim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: null,
+      cellPx: 6.9,
+    });
+    expect(zoomedOut.showSurveyGrid).toBe(false);
+    expect(zoomedOut.surveyCount).toBe(0);
+
+    const zoomedIn = layers.update(sim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: null,
+      cellPx: 7,
+    });
+    expect(zoomedIn.showSurveyGrid).toBe(true);
+    const expectedCols = Math.ceil(sim.grid.w / 4);
+    const expectedRows = Math.ceil(sim.grid.h / 4);
+    expect(zoomedIn.surveyCount).toBe(expectedCols * expectedRows);
+    // First marker sits at cell corner (0, 0) -> world (-w/2, -h/2).
+    const first = cellToWorld(0, 0, sim.grid);
+    expect(zoomedIn.surveyCoords[0]).toBeCloseTo(first.x, 5);
+    expect(zoomedIn.surveyCoords[1]).toBeCloseTo(first.z, 5);
+  });
+
+  it('projects Base footprints for player, allied Fleet B, and seen Rival Base with Visibility filtering', () => {
+    // 1. Rival mission: Rival Base is hidden from Fleet 0 until Fleet 0 sees it, and dashed danger-colored when seen.
+    const { level: rivalLevel, idx: rivalIdx } = levelById('contested-ground');
+    const rivalSim = createSim(rivalLevel, withDefaults(rivalLevel), levelSeed(rivalIdx));
+    const rival = rivalSim.fleets.find((f) => f.opponent)!;
+    const layers = new WorldLayers3D();
+
+    // Initially Fleet 0 has not seen the Rival Base.
+    expect(rivalSim.fleets[0].seen[rivalSim.grid.idx(rival.base.x, rival.base.y)]).toBe(0);
+    const f0Snap = layers.update(rivalSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: 0,
+      cellPx: 12,
+    });
+    const f0Bases = f0Snap.bases.slice(0, f0Snap.baseCount);
+    expect(f0Bases).toHaveLength(1);
+    expect(f0Bases[0].fleet).toBe(0);
+    expect(f0Bases[0].dashed).toBe(false);
+    expect(f0Bases[0].color).toBe(PALETTE.ink);
+
+    // All-fleets view includes Rival's own sightings -> Rival Base is visible as dashed danger.
+    const allSnap = layers.update(rivalSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: null,
+      cellPx: 12,
+    });
+    const allBases = allSnap.bases.slice(0, allSnap.baseCount);
+    expect(allBases).toHaveLength(2);
+    const rivalBaseMarker = allBases.find((b) => b.opponent)!;
+    const expectedRivalPos = cellToWorld(rival.base.x + 0.5, rival.base.y + 0.5, rivalSim.grid);
+    expect(rivalBaseMarker.wx).toBeCloseTo(expectedRivalPos.x, 5);
+    expect(rivalBaseMarker.wz).toBeCloseTo(expectedRivalPos.z, 5);
+    expect(rivalBaseMarker.dashed).toBe(true);
+    expect(rivalBaseMarker.color).toBe(PALETTE.danger);
+
+    // 2. Allied multi-fleet mission: Fleet B base is solid in fleetB color when seen.
+    const multiIdx = LEVELS.findIndex((l) => l.fleets && l.fleets.some((f) => !f.opponent));
+    const multiSim = createSim(LEVELS[multiIdx], withDefaults(LEVELS[multiIdx]), levelSeed(multiIdx));
+    const multiSnap = layers.update(multiSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: null,
+      cellPx: 12,
+    });
+    const multiBases = multiSnap.bases.slice(0, multiSnap.baseCount);
+    expect(multiBases).toHaveLength(2);
+    const baseB = multiBases.find((b) => b.fleet === 1)!;
+    expect(baseB.dashed).toBe(false);
+    expect(baseB.opponent).toBe(false);
+    expect(baseB.color).toBe(PALETTE.fleetB);
+  });
+
+  it('projects Common Picture live-link radii only when board mode is live and respecting View Fleet', () => {
+    const { level, idx } = levelById('common-picture');
+    const liveCfg = { ...withDefaults(level), board: 'live' as const };
+    const liveSim = createSim(level, liveCfg, levelSeed(idx));
+    const layers = new WorldLayers3D();
+
+    const liveSnap = layers.update(liveSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: null,
+      cellPx: 12,
+    });
+    expect(liveSnap.liveLinkCount).toBe(1);
+    const link = liveSnap.liveLinks[0];
+    const baseWorld = cellToWorld(liveSim.fleets[0].base.x + 0.5, liveSim.fleets[0].base.y + 0.5, liveSim.grid);
+    expect(link.wx).toBeCloseTo(baseWorld.x, 5);
+    expect(link.wz).toBeCloseTo(baseWorld.z, 5);
+    expect(link.radius).toBe(level.board!.reach);
+    expect(link.color).toBe(PALETTE.radio);
+    expect(link.opacity).toBeCloseTo(0.4, 5);
+
+    // When board is 'base' (not live), no live-link radius is emitted.
+    const baseOnlySim = createSim(level, { ...withDefaults(level), board: 'base' }, levelSeed(idx));
+    const baseOnlySnap = layers.update(baseOnlySim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: null,
+      cellPx: 12,
+    });
+    expect(baseOnlySnap.liveLinkCount).toBe(0);
+
+    // Explicit View Fleet filtering on live-link radii: viewFleet = 0 includes Fleet 0's live link,
+    // while a multi-fleet setup with a second fleet excludes Fleet 0 when viewing Fleet 1.
+    const multiIdx = LEVELS.findIndex((l) => l.fleets && l.fleets.some((f) => !f.opponent));
+    const multiLevel = { ...LEVELS[multiIdx], board: { reach: 10, cost: 0 } };
+    const multiSim = createSim(multiLevel, { ...withDefaults(multiLevel), board: 'live' }, levelSeed(multiIdx));
+    multiSim.fleets[0].cfg.board = 'live';
+    multiSim.fleets[1].cfg.board = 'base';
+    const vf0Snap = layers.update(multiSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: 0,
+      cellPx: 12,
+    });
+    expect(vf0Snap.liveLinkCount).toBe(1);
+    expect(vf0Snap.liveLinks[0].fleet).toBe(0);
+    const vf1Snap = layers.update(multiSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: 1,
+      cellPx: 12,
+    });
+    expect(vf1Snap.liveLinkCount).toBe(0);
+  });
+
+  it('projects Ore deposits and dropped Ore clusters scaled by remaining Ore with strict View Fleet Visibility', () => {
+    const { level, idx } = levelById('contested-ground');
+    const sim = createSim(level, withDefaults(level), levelSeed(idx));
+    const rival = sim.fleets.find((f) => f.opponent)!;
+    const layers = new WorldLayers3D();
+
+    // Ensure we have deposits with distinct visibility & remaining Ore states.
+    expect(sim.deposits.length).toBeGreaterThanOrEqual(2);
+    const dPlayer = sim.deposits[0];
+    const dRivalOnly = sim.deposits[1];
+
+    // Configure dPlayer as half-depleted and seen by Fleet 0.
+    dPlayer.seen = true;
+    dPlayer.rivalSeen = false;
+    sim.fleets[0].seen[sim.grid.idx(dPlayer.x, dPlayer.y)] = 1;
+    sim.shown[sim.grid.idx(dPlayer.x, dPlayer.y)] = 1;
+    dPlayer.amt = Math.floor(dPlayer.amt0 / 2);
+
+    // Configure dRivalOnly as empty and seen only by the Rival Fleet.
+    dRivalOnly.seen = false;
+    dRivalOnly.rivalSeen = true;
+    dRivalOnly.amt = 0;
+
+    // Hide all other deposits so counts are exact.
+    for (let i = 2; i < sim.deposits.length; i++) {
+      sim.deposits[i].seen = false;
+      sim.deposits[i].rivalSeen = false;
+    }
+
+    // Add a dropped Ore cluster on a cell seen by Fleet 0 (no perimeter ring, 2 chunks).
+    sim.deposits.push({
+      id: 999,
+      x: sim.fleets[0].base.x,
+      y: sim.fleets[0].base.y,
+      r: 0.5,
+      amt: 2,
+      amt0: 2,
+      seen: true,
+      rivalSeen: false,
+      announced: false,
+      dots: [[0.1, -0.1], [-0.2, 0.2], [0.2, 0.1]],
+      dropped: true,
+    });
+
+    // Fleet 0 view: sees dPlayer (active perimeter + half chunks) and dropped Ore (2 chunks, no perimeter), NOT dRivalOnly.
+    const f0Snap = layers.update(sim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: 0,
+      cellPx: 12,
+    });
+    expect(f0Snap.depositPerimeterCount).toBe(1);
+    const p0 = f0Snap.depositPerimeters[0];
+    const expectedP0 = cellToWorld(dPlayer.x + 0.5, dPlayer.y + 0.5, sim.grid);
+    expect(p0.wx).toBeCloseTo(expectedP0.x, 5);
+    expect(p0.wz).toBeCloseTo(expectedP0.z, 5);
+    expect(p0.radius).toBeCloseTo(dPlayer.r + 0.9, 5);
+    expect(p0.depleted).toBe(false);
+    expect(p0.opacity).toBeCloseTo(0.35, 5);
+
+    const expectedPlayerChunks = Math.ceil((dPlayer.amt / dPlayer.amt0) * dPlayer.dots.length);
+    expect(f0Snap.oreChunkCount).toBe(expectedPlayerChunks + 2);
+
+    // Rival view: sees ONLY dRivalOnly (depleted perimeter, 0 chunks).
+    const rivalSnap = layers.update(sim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: rival.id,
+      cellPx: 12,
+    });
+    expect(rivalSnap.depositPerimeterCount).toBe(1);
+    expect(rivalSnap.depositPerimeters[0].depleted).toBe(true);
+    expect(rivalSnap.depositPerimeters[0].opacity).toBeCloseTo(0.15, 5);
+    expect(rivalSnap.oreChunkCount).toBe(0);
+
+    // All-fleets view: sees both regular deposit perimeters (dPlayer + dRivalOnly) + dropped Ore chunks.
+    const allSnap = layers.update(sim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: null,
+      cellPx: 12,
+    });
+    expect(allSnap.depositPerimeterCount).toBe(2);
+    expect(allSnap.oreChunkCount).toBe(expectedPlayerChunks + 2);
+  });
+
+  it('deduplicates and animates radio ping Signals over PING_TICKS, freezing when paused and snapping at 64x/Max', () => {
+    const { level, idx } = levelById('contested-ground');
+    const sim = createSim(level, withDefaults(level), levelSeed(idx));
+    const rival = sim.fleets.find((f) => f.opponent)!;
+
+    // Seed two close player pings (should deduplicate to the newest one) + one far player ping + one rival ping.
+    const t0 = sim.tick;
+    sim.fleets[0].pings.push(
+      { x: 10, y: 10, r: 12, t: t0 }, // older, within r/2 (6) of (12, 10) -> deduplicated out
+      { x: 12, y: 10, r: 12, t: t0 }, // newer -> kept
+      { x: 30, y: 10, r: 12, t: t0 }, // far -> kept
+    );
+    rival.pings.push({ x: 50, y: 20, r: 10, t: t0 });
+
+    const layers = new WorldLayers3D();
+
+    // First frame at 1x (100ms per tick), dtMs = 0 -> age = 0, radius = r * 0.35, opacity = 0.55.
+    const s0 = layers.update(sim, PALETTE, { dtMs: 0, speed: 1, running: true, viewFleet: null, cellPx: 12 });
+    expect(s0.radioPingCount).toBe(3); // 2 deduplicated player pings + 1 rival ping
+    const pNew = s0.radioPings.slice(0, s0.radioPingCount).find((p) => p.fleet === 0 && Math.abs(p.wx - cellToWorld(12.5, 10.5, sim.grid).x) < 1e-4)!;
+    expect(pNew).toBeDefined();
+    expect(pNew.age).toBeCloseTo(0, 5);
+    expect(pNew.radius).toBeCloseTo(12 * 0.35, 5);
+    expect(pNew.opacity).toBeCloseTo(0.55, 5);
+    expect(pNew.color).toBe(PALETTE.radio);
+
+    const pRival = s0.radioPings.slice(0, s0.radioPingCount).find((p) => p.fleet === rival.id)!;
+    expect(pRival.color).toBe(PALETTE.danger);
+
+    // Advance 50ms at 1x (half a tick) -> age = 0.5 / PING_TICKS.
+    const sHalf = layers.update(sim, PALETTE, { dtMs: 50, speed: 1, running: true, viewFleet: 0, cellPx: 12 });
+    expect(sHalf.radioPingCount).toBe(2); // View Fleet = 0 excludes rival ping
+    const expectedAge = 0.5 / PING_TICKS;
+    expect(sHalf.radioPings[0].age).toBeCloseTo(expectedAge, 5);
+    expect(sHalf.radioPings[0].radius).toBeCloseTo(12 * (0.35 + 0.65 * expectedAge), 5);
+    expect(sHalf.radioPings[0].opacity).toBeCloseTo(0.55 * (1 - expectedAge), 5);
+
+    // While paused, dtMs must NOT advance ping expansion or decay.
+    const sPaused = layers.update(sim, PALETTE, { dtMs: 500, speed: 1, running: false, viewFleet: 0, cellPx: 12 });
+    expect(sPaused.radioPings[0].age).toBeCloseTo(expectedAge, 5);
+    expect(sPaused.radioPings[0].radius).toBeCloseTo(sHalf.radioPings[0].radius, 5);
+
+    // At 64x (snapped), age snaps to discrete (sim.tick - p.t) / PING_TICKS = 0.
+    const sSnap = layers.update(sim, PALETTE, { dtMs: 50, speed: 64, running: true, viewFleet: 0, cellPx: 12 });
+    expect(sSnap.radioPings[0].age).toBeCloseTo(0, 5);
+  });
+
+  it('projects planted Beacon network links for same-Fleet beacons within radio reach with radio-aware opacity', () => {
+    const { level, idx } = levelById('echo-canyon');
+    const radioCfg = { ...withDefaults(level), comm: 'radio' as const, crew: { ...withDefaults(level).crew, beacon: 3 } };
+    const sim = createSim(level, radioCfg, levelSeed(idx));
+
+    const beacons = sim.agents.filter((a) => a.role === 'beacon');
+    expect(beacons.length).toBeGreaterThanOrEqual(3);
+    const r = reach(sim, beacons[0]);
+
+    // Plant beacons 0 and 1 within reach of each other; plant beacon 2 out of reach of both.
+    beacons[0].state = 'planted';
+    beacons[0].x = 2;
+    beacons[0].y = 10;
+    beacons[1].state = 'planted';
+    beacons[1].x = 2 + Math.floor(r / 2);
+    beacons[1].y = 10;
+    beacons[2].state = 'planted';
+    beacons[2].x = Math.min(sim.grid.w - 2, beacons[1].x + r + 4);
+    beacons[2].y = 10;
+    expect(beacons[2].x - beacons[1].x).toBeGreaterThan(r);
+
+    const layers = new WorldLayers3D();
+    const radioSnap = layers.update(sim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: null,
+      cellPx: 12,
+    });
+    expect(radioSnap.beaconLinkCount).toBe(1);
+    const link = radioSnap.beaconLinks[0];
+    const p0 = cellToWorld(beacons[0].x + 0.5, beacons[0].y + 0.5, sim.grid);
+    const p1 = cellToWorld(beacons[1].x + 0.5, beacons[1].y + 0.5, sim.grid);
+    expect(link.x1).toBeCloseTo(p0.x, 5);
+    expect(link.z1).toBeCloseTo(p0.z, 5);
+    expect(link.x2).toBeCloseTo(p1.x, 5);
+    expect(link.z2).toBeCloseTo(p1.z, 5);
+    expect(link.radioActive).toBe(true);
+    expect(link.opacity).toBeCloseTo(0.45, 5);
+    expect(link.color).toBe(PALETTE.beacon);
+
+    // When fleet comm is not 'radio', beacon link opacity dims to 0.15.
+    const trailsCfg = { ...withDefaults(level), comm: 'trails' as const, crew: { ...withDefaults(level).crew, beacon: 2 } };
+    const dimSim = createSim(level, trailsCfg, levelSeed(idx));
+    const dimBeacons = dimSim.agents.filter((a) => a.role === 'beacon');
+    dimBeacons[0].state = 'planted';
+    dimBeacons[0].x = 10;
+    dimBeacons[0].y = 10;
+    dimBeacons[1].state = 'planted';
+    dimBeacons[1].x = 12;
+    dimBeacons[1].y = 10;
+
+    const dimSnap = layers.update(dimSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: null,
+      cellPx: 12,
+    });
+    expect(dimSnap.beaconLinkCount).toBe(1);
+    expect(dimSnap.beaconLinks[0].radioActive).toBe(false);
+    expect(dimSnap.beaconLinks[0].opacity).toBeCloseTo(0.15, 5);
+
+    // Cross-fleet isolation: planted Beacons from different Fleets never link even when adjacent.
+    const multiIdx = LEVELS.findIndex((l) => l.fleets && l.fleets.some((f) => !f.opponent));
+    const multiSim = createSim(LEVELS[multiIdx], withDefaults(LEVELS[multiIdx]), levelSeed(multiIdx));
+    const a0 = multiSim.agents.find((a) => a.fleet === 0)!;
+    const a1 = multiSim.agents.find((a) => a.fleet === 1)!;
+    a0.state = 'planted';
+    a0.x = 10;
+    a0.y = 10;
+    a1.state = 'planted';
+    a1.x = 11;
+    a1.y = 10;
+    const crossSnap = layers.update(multiSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: null,
+      cellPx: 12,
+    });
+    expect(crossSnap.beaconLinkCount).toBe(0);
+
+    // View Fleet Visibility filtering: Fleet B's planted Beacon pair on unseen cells is hidden from Fleet 0 view.
+    const bAgents = multiSim.agents.filter((a) => a.fleet === 1);
+    expect(bAgents.length).toBeGreaterThanOrEqual(2);
+    // Find two adjacent cells unseen by Fleet 0.
+    let bx = -1;
+    let by = -1;
+    for (let y = 1; y < multiSim.grid.h - 1 && bx < 0; y++) {
+      for (let x = 1; x < multiSim.grid.w - 2; x++) {
+        if (!multiSim.fleets[0].seen[multiSim.grid.idx(x, y)] && !multiSim.fleets[0].seen[multiSim.grid.idx(x + 1, y)]) {
+          bx = x;
+          by = y;
+          break;
+        }
+      }
+    }
+    expect(bx).toBeGreaterThanOrEqual(0);
+    bAgents[0].state = 'planted';
+    bAgents[0].x = bx;
+    bAgents[0].y = by;
+    bAgents[1].state = 'planted';
+    bAgents[1].x = bx + 1;
+    bAgents[1].y = by;
+    const f0HiddenSnap = layers.update(multiSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: 0,
+      cellPx: 12,
+    });
+    expect(f0HiddenSnap.beaconLinkCount).toBe(0);
+    const f1VisibleSnap = layers.update(multiSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: 1,
+      cellPx: 12,
+    });
+    expect(f1VisibleSnap.beaconLinkCount).toBe(1);
+  });
+});

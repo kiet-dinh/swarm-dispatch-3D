@@ -1,13 +1,20 @@
 import type { MutableRefObject } from 'react';
 import {
+  AdditiveBlending,
   BoxGeometry,
+  BufferAttribute,
+  BufferGeometry,
   Color,
   CylinderGeometry,
   DirectionalLight,
+  DodecahedronGeometry,
   DoubleSide,
   ExtrudeGeometry,
   HemisphereLight,
   InstancedMesh,
+  LineBasicMaterial,
+  LineDashedMaterial,
+  LineSegments,
   MOUSE,
   Matrix4,
   Mesh,
@@ -21,6 +28,7 @@ import {
   RingGeometry,
   Scene,
   Shape,
+  SphereGeometry,
   Spherical,
   TOUCH,
   Timer,
@@ -36,6 +44,12 @@ import { readPalette } from '../render/drawMap';
 import type { Palette } from '../render/drawMap';
 import { AgentMirror3D, FrameThrottle3D } from './agentMirror';
 import type { AgentFrameSnapshot } from './agentMirror';
+import {
+  SCENT_COLOR_DANGER,
+  SCENT_COLOR_FLEET_B,
+  WorldLayers3D,
+} from './worldLayers';
+import type { WorldLayersSnapshot } from './worldLayers';
 import {
   CAMERA_FOV_DEG,
   DisposalTracker,
@@ -75,9 +89,204 @@ export interface Map3DHandle {
 const ROCK_HEIGHT = 0.85;
 const RUBBLE_HEIGHT = 0.65;
 const FOG_Y = 0.02;
+const WEAR_Y = 0.004;
+const SCENT_Y = 0.008;
+const SURVEY_Y = 0.014;
+const DEPOSIT_RING_Y = 0.03;
+const LIVE_LINK_Y = 0.035;
+const BASE_Y = 0.04;
+const PING_DOME_Y = 0.02;
+const PING_RING_Y = 0.06;
+const BEACON_LINK_Y = 0.42;
 const CONTEXT_LOST_GRACE_MS = 1500;
 const FIT_ANGLE_EPS = 0.03;
 const BEACON_HALO_SPIN = 1.4;
+const TAU = Math.PI * 2;
+
+/** Reusable dynamic LineSegments pool with cumulative dash distances and zero per-frame allocations. */
+class DynamicLinePool {
+  readonly line: LineSegments;
+  readonly material: LineBasicMaterial | LineDashedMaterial;
+  private readonly geo = new BufferGeometry();
+  private readonly dashed: boolean;
+  private readonly useVertexColors: boolean;
+  private posBuf = new Float32Array(0);
+  private colBuf = new Float32Array(0);
+  private distBuf = new Float32Array(0);
+  private vertexCount = 0;
+
+  constructor(scene: Scene, material: LineBasicMaterial | LineDashedMaterial, dashed: boolean, useVertexColors: boolean) {
+    this.material = material;
+    this.dashed = dashed;
+    this.useVertexColors = useVertexColors;
+    this.line = new LineSegments(this.geo, this.material);
+    this.line.frustumCulled = false;
+    this.line.visible = false;
+    scene.add(this.line);
+  }
+
+  private ensureVertices(neededVerts: number): void {
+    const neededFloats = neededVerts * 3;
+    if (neededFloats <= this.posBuf.length) return;
+    const nextVerts = Math.max(neededVerts, (this.posBuf.length / 3) * 2, 64);
+    const nextPos = new Float32Array(nextVerts * 3);
+    nextPos.set(this.posBuf);
+    this.posBuf = nextPos;
+    this.geo.setAttribute('position', new BufferAttribute(this.posBuf, 3));
+    if (this.useVertexColors) {
+      const nextCol = new Float32Array(nextVerts * 3);
+      nextCol.set(this.colBuf);
+      this.colBuf = nextCol;
+      this.geo.setAttribute('color', new BufferAttribute(this.colBuf, 3));
+    }
+    if (this.dashed) {
+      const nextDist = new Float32Array(nextVerts);
+      nextDist.set(this.distBuf);
+      this.distBuf = nextDist;
+      this.geo.setAttribute('lineDistance', new BufferAttribute(this.distBuf, 1));
+    }
+  }
+
+  begin(): void {
+    this.vertexCount = 0;
+  }
+
+  pushSegment(
+    x1: number,
+    y1: number,
+    z1: number,
+    x2: number,
+    y2: number,
+    z2: number,
+    color?: Color,
+    startDist = 0,
+  ): number {
+    this.ensureVertices(this.vertexCount + 2);
+    const v0 = this.vertexCount;
+    const o = v0 * 3;
+    this.posBuf[o] = x1;
+    this.posBuf[o + 1] = y1;
+    this.posBuf[o + 2] = z1;
+    this.posBuf[o + 3] = x2;
+    this.posBuf[o + 4] = y2;
+    this.posBuf[o + 5] = z2;
+    if (this.useVertexColors && color) {
+      this.colBuf[o] = color.r;
+      this.colBuf[o + 1] = color.g;
+      this.colBuf[o + 2] = color.b;
+      this.colBuf[o + 3] = color.r;
+      this.colBuf[o + 4] = color.g;
+      this.colBuf[o + 5] = color.b;
+    }
+    const endDist = startDist + Math.hypot(x2 - x1, y2 - y1, z2 - z1);
+    if (this.dashed) {
+      this.distBuf[v0] = startDist;
+      this.distBuf[v0 + 1] = endDist;
+    }
+    this.vertexCount += 2;
+    return endDist;
+  }
+
+  pushRect(cx: number, y: number, cz: number, halfExtent: number, color?: Color): void {
+    const x0 = cx - halfExtent;
+    const x1 = cx + halfExtent;
+    const z0 = cz - halfExtent;
+    const z1 = cz + halfExtent;
+    let d = 0;
+    d = this.pushSegment(x0, y, z0, x1, y, z0, color, d);
+    d = this.pushSegment(x1, y, z0, x1, y, z1, color, d);
+    d = this.pushSegment(x1, y, z1, x0, y, z1, color, d);
+    this.pushSegment(x0, y, z1, x0, y, z0, color, d);
+  }
+
+  pushCircle(cx: number, y: number, cz: number, radius: number, segments: number, color?: Color): void {
+    let prevX = cx + radius;
+    let prevZ = cz;
+    let d = 0;
+    for (let i = 1; i <= segments; i++) {
+      const a = (i / segments) * TAU;
+      const nx = cx + Math.cos(a) * radius;
+      const nz = cz + Math.sin(a) * radius;
+      d = this.pushSegment(prevX, y, prevZ, nx, y, nz, color, d);
+      prevX = nx;
+      prevZ = nz;
+    }
+  }
+
+  commit(): void {
+    this.line.visible = this.vertexCount > 0;
+    this.geo.setDrawRange(0, this.vertexCount);
+    if (this.vertexCount === 0) return;
+    const posAttr = this.geo.getAttribute('position');
+    if (posAttr) posAttr.needsUpdate = true;
+    if (this.useVertexColors) {
+      const colAttr = this.geo.getAttribute('color');
+      if (colAttr) colAttr.needsUpdate = true;
+    }
+    if (this.dashed) {
+      const distAttr = this.geo.getAttribute('lineDistance');
+      if (distAttr) distAttr.needsUpdate = true;
+    }
+  }
+
+  dispose(scene: Scene): void {
+    scene.remove(this.line);
+    this.geo.dispose();
+    this.material.dispose();
+  }
+}
+
+/** Reusable grow-on-demand InstancedMesh wrapper with clean disposal. */
+class DynamicInstancedPool {
+  mesh: InstancedMesh | null = null;
+  private capacity = 0;
+  private readonly scene: Scene;
+  private readonly geo: PlaneGeometry | DodecahedronGeometry | RingGeometry | SphereGeometry;
+  private readonly mat: MeshBasicMaterial | MeshStandardMaterial;
+  private readonly minCap: number;
+  private readonly castShadow: boolean;
+
+  constructor(
+    scene: Scene,
+    geo: PlaneGeometry | DodecahedronGeometry | RingGeometry | SphereGeometry,
+    mat: MeshBasicMaterial | MeshStandardMaterial,
+    minCap: number,
+    castShadow: boolean,
+  ) {
+    this.scene = scene;
+    this.geo = geo;
+    this.mat = mat;
+    this.minCap = minCap;
+    this.castShadow = castShadow;
+  }
+
+  ensure(needed: number): { mesh: InstancedMesh; recreated: boolean } {
+    if (this.mesh && needed <= this.capacity) {
+      return { mesh: this.mesh, recreated: false };
+    }
+    if (this.mesh) {
+      this.scene.remove(this.mesh);
+      this.mesh.dispose();
+    }
+    this.capacity = Math.max(this.minCap, Math.ceil(needed * 1.5));
+    const mesh = new InstancedMesh(this.geo, this.mat, this.capacity);
+    mesh.castShadow = this.castShadow;
+    mesh.receiveShadow = this.castShadow;
+    mesh.frustumCulled = false;
+    mesh.count = 0;
+    this.scene.add(mesh);
+    this.mesh = mesh;
+    return { mesh, recreated: true };
+  }
+
+  dispose(): void {
+    if (!this.mesh) return;
+    this.scene.remove(this.mesh);
+    this.mesh.dispose();
+    this.mesh = null;
+    this.capacity = 0;
+  }
+}
 
 function createScoutGeometry(): ExtrudeGeometry {
   const shape = new Shape();
@@ -364,6 +573,147 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     return agentPools;
   };
 
+  // Shared world-layer geometries & materials (Signals, Stigmergy, Ore deposits, survey grid).
+  const scentGeo = new PlaneGeometry(0.86, 0.86);
+  scentGeo.rotateX(-Math.PI / 2);
+  const scentMat = new MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    blending: AdditiveBlending,
+    depthWrite: false,
+  });
+  const wearGeo = new PlaneGeometry(1, 1);
+  wearGeo.rotateX(-Math.PI / 2);
+  const wearMat = new MeshBasicMaterial({ color: 0xffffff });
+  const surveyGeo = new PlaneGeometry(0.12, 0.12);
+  surveyGeo.rotateX(-Math.PI / 2);
+  const surveyMat = new MeshBasicMaterial({ color: palette.line });
+  const oreChunkGeo = new DodecahedronGeometry(0.16, 0);
+  const oreChunkMat = new MeshStandardMaterial({ color: palette.ore, roughness: 0.35, metalness: 0.25 });
+  const pingRingGeo = new RingGeometry(0.94, 1.0, 32);
+  pingRingGeo.rotateX(-Math.PI / 2);
+  const pingRingMat = new MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    blending: AdditiveBlending,
+    depthWrite: false,
+    side: DoubleSide,
+  });
+  const pingDomeGeo = new SphereGeometry(1, 20, 10, 0, TAU, 0, Math.PI / 2);
+  const pingDomeMat = new MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    blending: AdditiveBlending,
+    depthWrite: false,
+    side: DoubleSide,
+  });
+
+  for (const geo of [scentGeo, wearGeo, surveyGeo, oreChunkGeo, pingRingGeo, pingDomeGeo]) {
+    tracker.add(() => geo.dispose());
+  }
+  for (const mat of [scentMat, wearMat, surveyMat, oreChunkMat, pingRingMat, pingDomeMat]) {
+    tracker.add(() => mat.dispose());
+  }
+
+  const scentPool = new DynamicInstancedPool(scene, scentGeo, scentMat, 256, false);
+  const wearPool = new DynamicInstancedPool(scene, wearGeo, wearMat, 256, false);
+  const surveyPool = new DynamicInstancedPool(scene, surveyGeo, surveyMat, 256, false);
+  const oreChunkPool = new DynamicInstancedPool(scene, oreChunkGeo, oreChunkMat, 128, true);
+  const pingRingPool = new DynamicInstancedPool(scene, pingRingGeo, pingRingMat, 32, false);
+  const pingDomePool = new DynamicInstancedPool(scene, pingDomeGeo, pingDomeMat, 32, false);
+  let lastSurveyCount = -1;
+  let lastSurveyRef: Float32Array | null = null;
+
+  for (const pool of [scentPool, wearPool, surveyPool, oreChunkPool, pingRingPool, pingDomePool]) {
+    tracker.add(() => pool.dispose());
+  }
+
+  // Batched dynamic line pools for Base footprints, Common Picture live-links, deposit perimeters, and Beacon links.
+  const baseSolidLines = new DynamicLinePool(scene, new LineBasicMaterial({ vertexColors: true }), false, true);
+  const baseRivalLines = new DynamicLinePool(
+    scene,
+    new LineDashedMaterial({ color: palette.danger, dashSize: 0.4, gapSize: 0.3 }),
+    true,
+    false,
+  );
+  const liveLinkLines = new DynamicLinePool(
+    scene,
+    new LineDashedMaterial({
+      vertexColors: true,
+      dashSize: 0.45,
+      gapSize: 0.45,
+      transparent: true,
+      opacity: 0.4,
+      depthWrite: false,
+    }),
+    true,
+    true,
+  );
+  const depositActiveLines = new DynamicLinePool(
+    scene,
+    new LineDashedMaterial({
+      color: palette.ore,
+      dashSize: 0.35,
+      gapSize: 0.45,
+      transparent: true,
+      opacity: 0.35,
+      depthWrite: false,
+    }),
+    true,
+    false,
+  );
+  const depositDepletedLines = new DynamicLinePool(
+    scene,
+    new LineDashedMaterial({
+      color: palette.ore,
+      dashSize: 0.35,
+      gapSize: 0.45,
+      transparent: true,
+      opacity: 0.15,
+      depthWrite: false,
+    }),
+    true,
+    false,
+  );
+  const beaconActiveLines = new DynamicLinePool(
+    scene,
+    new LineDashedMaterial({
+      color: palette.beacon,
+      dashSize: 0.28,
+      gapSize: 0.32,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+    }),
+    true,
+    false,
+  );
+  const beaconDimLines = new DynamicLinePool(
+    scene,
+    new LineDashedMaterial({
+      color: palette.beacon,
+      dashSize: 0.28,
+      gapSize: 0.32,
+      transparent: true,
+      opacity: 0.15,
+      depthWrite: false,
+    }),
+    true,
+    false,
+  );
+
+  for (const pool of [
+    baseSolidLines,
+    baseRivalLines,
+    liveLinkLines,
+    depositActiveLines,
+    depositDepletedLines,
+    beaconActiveLines,
+    beaconDimLines,
+  ]) {
+    tracker.add(() => pool.dispose(scene));
+  }
+
   // Scratch math objects reused across frames (zero hot-loop allocations).
   const scratchMat = new Matrix4();
   const scratchPos = new Vector3();
@@ -374,6 +724,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const scratchSpherical = new Spherical();
   const scratchUp = new Vector3(0, 1, 0);
   const scratchColor = new Color();
+  const groundColor = new Color(palette.ground);
+  const lineColor = new Color(palette.line);
+  const trailColor = new Color(palette.trail);
+  const fleetBColor = new Color(palette.fleetB);
+  const dangerColor = new Color(palette.danger);
 
   const writeOrientedAgent = (mesh: InstancedMesh, idx: number, wx: number, wz: number, yaw: number) => {
     scratchPos.set(wx, 0, wz);
@@ -518,6 +873,160 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     fogMesh.instanceMatrix.needsUpdate = true;
   };
 
+  const applyWorldLayersSnapshot = (snap: WorldLayersSnapshot) => {
+    // 1. Fleet scent trails (Signals).
+    if (snap.scentCount > 0 || scentPool.mesh) {
+      if (snap.scentCount > 0) {
+        const { mesh } = scentPool.ensure(snap.scentCount);
+        scratchScale.set(1, 1, 1);
+        for (let i = 0; i < snap.scentCount; i++) {
+          const o = i * 4;
+          scratchPos.set(snap.scentData[o], SCENT_Y, snap.scentData[o + 1]);
+          scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
+          mesh.setMatrixAt(i, scratchMat);
+          const alpha = snap.scentData[o + 2];
+          const slot = snap.scentData[o + 3];
+          const base = slot === SCENT_COLOR_DANGER ? dangerColor : slot === SCENT_COLOR_FLEET_B ? fleetBColor : trailColor;
+          scratchColor.copy(base).multiplyScalar(alpha);
+          mesh.setColorAt(i, scratchColor);
+        }
+      }
+      if (scentPool.mesh) finalizeInstancedMesh(scentPool.mesh, snap.scentCount, true);
+    }
+
+    // 2. Worn paths (Stigmergy).
+    if (snap.wearCount > 0 || wearPool.mesh) {
+      if (snap.wearCount > 0) {
+        const { mesh } = wearPool.ensure(snap.wearCount);
+        scratchScale.set(1, 1, 1);
+        for (let i = 0; i < snap.wearCount; i++) {
+          const o = i * 3;
+          scratchPos.set(snap.wearData[o], WEAR_Y, snap.wearData[o + 1]);
+          scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
+          mesh.setMatrixAt(i, scratchMat);
+          scratchColor.copy(groundColor).lerp(lineColor, snap.wearData[o + 2]);
+          mesh.setColorAt(i, scratchColor);
+        }
+      }
+      if (wearPool.mesh) finalizeInstancedMesh(wearPool.mesh, snap.wearCount, true);
+    }
+
+    // 3. Survey grid markers (rebuilt only when grid dimensions change).
+    if (snap.showSurveyGrid && snap.surveyCount > 0) {
+      const { mesh, recreated } = surveyPool.ensure(snap.surveyCount);
+      if (recreated || snap.surveyCount !== lastSurveyCount || snap.surveyCoords !== lastSurveyRef) {
+        scratchScale.set(1, 1, 1);
+        for (let i = 0; i < snap.surveyCount; i++) {
+          scratchPos.set(snap.surveyCoords[i * 2], SURVEY_Y, snap.surveyCoords[i * 2 + 1]);
+          scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
+          mesh.setMatrixAt(i, scratchMat);
+        }
+        finalizeInstancedMesh(mesh, snap.surveyCount, false);
+        lastSurveyCount = snap.surveyCount;
+        lastSurveyRef = snap.surveyCoords;
+      }
+      mesh.visible = true;
+    } else if (surveyPool.mesh) {
+      surveyPool.mesh.visible = false;
+    }
+
+    // 4. Base footprints (solid player/allied, dashed Rival).
+    baseSolidLines.begin();
+    baseRivalLines.begin();
+    for (let i = 0; i < snap.baseCount; i++) {
+      const b = snap.bases[i];
+      if (b.dashed) {
+        baseRivalLines.pushRect(b.wx, BASE_Y, b.wz, 1.5);
+      } else {
+        scratchColor.set(b.color);
+        baseSolidLines.pushRect(b.wx, BASE_Y, b.wz, 1.5, scratchColor);
+      }
+    }
+    baseSolidLines.commit();
+    baseRivalLines.commit();
+
+    // 5. Common Picture live-link radii (Signals).
+    liveLinkLines.begin();
+    for (let i = 0; i < snap.liveLinkCount; i++) {
+      const l = snap.liveLinks[i];
+      scratchColor.set(l.color);
+      liveLinkLines.pushCircle(l.wx, LIVE_LINK_Y, l.wz, l.radius, 48, scratchColor);
+    }
+    liveLinkLines.commit();
+
+    // 6. Ore deposits (dashed perimeters) & remaining/dropped Ore clusters.
+    depositActiveLines.begin();
+    depositDepletedLines.begin();
+    for (let i = 0; i < snap.depositPerimeterCount; i++) {
+      const d = snap.depositPerimeters[i];
+      if (d.depleted) {
+        depositDepletedLines.pushCircle(d.wx, DEPOSIT_RING_Y, d.wz, d.radius, 32);
+      } else {
+        depositActiveLines.pushCircle(d.wx, DEPOSIT_RING_Y, d.wz, d.radius, 32);
+      }
+    }
+    depositActiveLines.commit();
+    depositDepletedLines.commit();
+
+    if (snap.oreChunkCount > 0 || oreChunkPool.mesh) {
+      if (snap.oreChunkCount > 0) {
+        const { mesh } = oreChunkPool.ensure(snap.oreChunkCount);
+        for (let i = 0; i < snap.oreChunkCount; i++) {
+          const o = i * 4;
+          const s = snap.oreChunkData[o + 2];
+          scratchPos.set(snap.oreChunkData[o], 0.13 * s, snap.oreChunkData[o + 1]);
+          scratchQuat.setFromAxisAngle(scratchUp, snap.oreChunkData[o + 3]);
+          scratchScale.set(s, s, s);
+          scratchMat.compose(scratchPos, scratchQuat, scratchScale);
+          mesh.setMatrixAt(i, scratchMat);
+        }
+      }
+      if (oreChunkPool.mesh) finalizeInstancedMesh(oreChunkPool.mesh, snap.oreChunkCount, false);
+    }
+
+    // 7. Radio ping Signals (expanding translucent rings & domes).
+    if (snap.radioPingCount > 0 || pingRingPool.mesh || pingDomePool.mesh) {
+      if (snap.radioPingCount > 0) {
+        const { mesh: ringMesh } = pingRingPool.ensure(snap.radioPingCount);
+        const { mesh: domeMesh } = pingDomePool.ensure(snap.radioPingCount);
+
+        for (let i = 0; i < snap.radioPingCount; i++) {
+          const p = snap.radioPings[i];
+          scratchPos.set(p.wx, PING_RING_Y, p.wz);
+          scratchScale.set(p.radius, 1, p.radius);
+          scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
+          ringMesh.setMatrixAt(i, scratchMat);
+          scratchColor.set(p.color).multiplyScalar(p.opacity);
+          ringMesh.setColorAt(i, scratchColor);
+
+          const domeHeight = Math.min(2.5, p.radius * 0.22);
+          scratchPos.set(p.wx, PING_DOME_Y, p.wz);
+          scratchScale.set(p.radius, domeHeight, p.radius);
+          scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
+          domeMesh.setMatrixAt(i, scratchMat);
+          scratchColor.set(p.color).multiplyScalar(p.opacity * 0.22);
+          domeMesh.setColorAt(i, scratchColor);
+        }
+      }
+      if (pingRingPool.mesh) finalizeInstancedMesh(pingRingPool.mesh, snap.radioPingCount, true);
+      if (pingDomePool.mesh) finalizeInstancedMesh(pingDomePool.mesh, snap.radioPingCount, true);
+    }
+
+    // 8. Planted Beacon network links (Signals).
+    beaconActiveLines.begin();
+    beaconDimLines.begin();
+    for (let i = 0; i < snap.beaconLinkCount; i++) {
+      const l = snap.beaconLinks[i];
+      if (l.radioActive) {
+        beaconActiveLines.pushSegment(l.x1, BEACON_LINK_Y, l.z1, l.x2, BEACON_LINK_Y, l.z2);
+      } else {
+        beaconDimLines.pushSegment(l.x1, BEACON_LINK_Y, l.z1, l.x2, BEACON_LINK_Y, l.z2);
+      }
+    }
+    beaconActiveLines.commit();
+    beaconDimLines.commit();
+  };
+
   const applyPaletteColors = (p: Palette) => {
     bgColor.set(p.bg);
     hemiLight.groundColor.set(p.bg);
@@ -529,6 +1038,18 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     rubblePayloadMat.color.set(p.rubble);
     fleetRingMat.color.set(p.fleetB);
     blockedRingMat.color.set(p.danger);
+    surveyMat.color.set(p.line);
+    oreChunkMat.color.set(p.ore);
+    baseRivalLines.material.color.set(p.danger);
+    depositActiveLines.material.color.set(p.ore);
+    depositDepletedLines.material.color.set(p.ore);
+    beaconActiveLines.material.color.set(p.beacon);
+    beaconDimLines.material.color.set(p.beacon);
+    groundColor.set(p.ground);
+    lineColor.set(p.line);
+    trailColor.set(p.trail);
+    fleetBColor.set(p.fleetB);
+    dangerColor.set(p.danger);
   };
 
   const configureMapExtents = (w: number, h: number) => {
@@ -571,6 +1092,13 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     camera.position.copy(controls.target).add(scratchOffset);
     controls.update();
     cameraDirty = true;
+  };
+
+  const approxCellPx = (s: Sim): number => {
+    const pose = getCurrentPose();
+    const fitDist = fitDistance3d(size.w, size.h, s.grid);
+    const zoom = pose.distance > 0 ? fitDist / pose.distance : 1;
+    return (size.w / s.grid.w) * zoom;
   };
 
   const reportZoomState = () => {
@@ -683,6 +1211,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     contextLost = false;
     clearContextTimer();
     terrainCache.reset();
+    worldLayers.reset();
     throttle.reset();
     accumulatedDtMs = 0;
     cameraDirty = true;
@@ -701,6 +1230,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
   const terrainCache = new TerrainCache3D();
   const agentMirror = new AgentMirror3D();
+  const worldLayers = new WorldLayers3D();
   const throttle = new FrameThrottle3D();
   let lastSim: Sim | null = sim0;
   let accumulatedDtMs = 0;
@@ -722,6 +1252,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       configureMapExtents(s.grid.w, s.grid.h);
       resize();
       terrainCache.reset();
+      worldLayers.reset();
       throttle.reset();
       accumulatedDtMs = 0;
       if (!preserve) {
@@ -758,8 +1289,16 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       running,
       viewFleet: vf,
     });
+    const worldSnap = worldLayers.update(s, palette, {
+      dtMs: accumulatedDtMs,
+      speed,
+      running,
+      viewFleet: vf,
+      cellPx: approxCellPx(s),
+    });
     accumulatedDtMs = 0;
     applyAgentSnapshot(agentSnap);
+    applyWorldLayersSnapshot(worldSnap);
 
     renderer.render(scene, camera);
     throttle.markDrawn({ nowMs: now, sim: s, viewFleet: vf, selectedId: selId });
@@ -777,7 +1316,15 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     running: runningRef.current,
     viewFleet: viewFleetRef.current,
   });
+  const initialWorld = worldLayers.update(sim0, palette, {
+    dtMs: 0,
+    speed: speedRef.current,
+    running: runningRef.current,
+    viewFleet: viewFleetRef.current,
+    cellPx: approxCellPx(sim0),
+  });
   applyAgentSnapshot(initialAgents);
+  applyWorldLayersSnapshot(initialWorld);
   renderer.render(scene, camera);
   throttle.markDrawn({ nowMs: performance.now(), sim: sim0, viewFleet: viewFleetRef.current, selectedId: selectedIdRef.current });
   raf = requestAnimationFrame(frame);
