@@ -11,8 +11,6 @@ export const SCENT_COLOR_DANGER = 2;
 export const DETAIL_CELL_PX = 7;
 
 export interface WorldLayersPalette {
-  ground: string;
-  line: string;
   ink: string;
   trail: string;
   fleetB: string;
@@ -116,8 +114,15 @@ function fleetHue(s: Sim, fleetId: number, ownColor: string, palette: WorldLayer
   return s.fleets[fleetId].opponent ? palette.danger : fleetId > 0 ? palette.fleetB : ownColor;
 }
 
+function growFloat32(buf: Float32Array<ArrayBuffer>, neededFloats: number, minLen: number): Float32Array<ArrayBuffer> {
+  if (neededFloats <= buf.length) return buf;
+  const next = new Float32Array(Math.max(neededFloats, buf.length * 2, minLen));
+  next.set(buf);
+  return next;
+}
+
 /**
- * Pure-TS, strictly read-only projector for 3D environment, resource, Stigmergy, and Signal layers.
+ * Pure-TS, strictly read-only projector for 3D environment, Ore deposit, Stigmergy, and Signal layers.
  * Reuses pooled typed arrays and records across frames to avoid hot-loop GC pressure.
  */
 export class WorldLayers3D {
@@ -172,28 +177,15 @@ export class WorldLayers3D {
     this.surveyTotal = total;
   }
 
-  private ensureScentCapacity(neededFloats: number): void {
-    if (neededFloats <= this.scentData.length) return;
-    const nextLen = Math.max(neededFloats, this.scentData.length * 2, 1024);
-    const next = new Float32Array(nextLen);
-    next.set(this.scentData);
-    this.scentData = next;
-  }
-
-  private ensureWearCapacity(neededFloats: number): void {
-    if (neededFloats <= this.wearData.length) return;
-    const nextLen = Math.max(neededFloats, this.wearData.length * 2, 1024);
-    const next = new Float32Array(nextLen);
-    next.set(this.wearData);
-    this.wearData = next;
-  }
-
-  private ensureOreChunkCapacity(neededFloats: number): void {
-    if (neededFloats <= this.oreChunkData.length) return;
-    const nextLen = Math.max(neededFloats, this.oreChunkData.length * 2, 512);
-    const next = new Float32Array(nextLen);
-    next.set(this.oreChunkData);
-    this.oreChunkData = next;
+  private writeOreChunk(offset: number, wx: number, wz: number, scale: number, yaw: number): number {
+    if (offset + 4 > this.oreChunkData.length) {
+      this.oreChunkData = growFloat32(this.oreChunkData, offset + 4, 512);
+    }
+    this.oreChunkData[offset] = wx;
+    this.oreChunkData[offset + 1] = wz;
+    this.oreChunkData[offset + 2] = scale;
+    this.oreChunkData[offset + 3] = yaw;
+    return offset + 4;
   }
 
   update(s: Sim, palette: WorldLayersPalette, options: WorldLayersUpdateOptions): WorldLayersSnapshot {
@@ -237,7 +229,7 @@ export class WorldLayers3D {
           const p = ph[i];
           if (p > 0.05 && seen[i] && !s.rock[i]) {
             if (scentOffset + 4 > this.scentData.length) {
-              this.ensureScentCapacity(scentOffset + 4);
+              this.scentData = growFloat32(this.scentData, scentOffset + 4, 1024);
             }
             this.scentData[scentOffset++] = x + 0.5 - halfW;
             this.scentData[scentOffset++] = wz;
@@ -260,7 +252,7 @@ export class WorldLayers3D {
           const wVal = wear[i];
           if (wVal >= 0.5 && seen[i] && !s.rock[i]) {
             if (wearOffset + 3 > this.wearData.length) {
-              this.ensureWearCapacity(wearOffset + 3);
+              this.wearData = growFloat32(this.wearData, wearOffset + 3, 1024);
             }
             this.wearData[wearOffset++] = x + 0.5 - halfW;
             this.wearData[wearOffset++] = wz;
@@ -355,13 +347,13 @@ export class WorldLayers3D {
         const count = Math.min(d.amt, d.dots.length);
         for (let k = 0; k < count; k++) {
           const [ox, oy] = d.dots[k];
-          if (oreChunkOffset + 4 > this.oreChunkData.length) {
-            this.ensureOreChunkCapacity(oreChunkOffset + 4);
-          }
-          this.oreChunkData[oreChunkOffset++] = wx + ox;
-          this.oreChunkData[oreChunkOffset++] = wz + oy;
-          this.oreChunkData[oreChunkOffset++] = 1.18;
-          this.oreChunkData[oreChunkOffset++] = (d.id * 1.7 + k * 2.3) % (Math.PI * 2);
+          oreChunkOffset = this.writeOreChunk(
+            oreChunkOffset,
+            wx + ox,
+            wz + oy,
+            1.18,
+            (d.id * 1.7 + k * 2.3) % (Math.PI * 2),
+          );
         }
         continue;
       }
@@ -383,13 +375,13 @@ export class WorldLayers3D {
       const n = d.amt > 0 && d.amt0 > 0 ? Math.min(d.dots.length, Math.ceil((d.amt / d.amt0) * d.dots.length)) : 0;
       for (let k = 0; k < n; k++) {
         const [ox, oy] = d.dots[k];
-        if (oreChunkOffset + 4 > this.oreChunkData.length) {
-          this.ensureOreChunkCapacity(oreChunkOffset + 4);
-        }
-        this.oreChunkData[oreChunkOffset++] = wx + ox;
-        this.oreChunkData[oreChunkOffset++] = wz + oy;
-        this.oreChunkData[oreChunkOffset++] = 1.0;
-        this.oreChunkData[oreChunkOffset++] = (d.id * 1.3 + k * 1.9) % (Math.PI * 2);
+        oreChunkOffset = this.writeOreChunk(
+          oreChunkOffset,
+          wx + ox,
+          wz + oy,
+          1.0,
+          (d.id * 1.3 + k * 1.9) % (Math.PI * 2),
+        );
       }
     }
 

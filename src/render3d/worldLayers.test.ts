@@ -5,8 +5,6 @@ import { SCENT_COLOR_DANGER, SCENT_COLOR_FLEET_B, SCENT_COLOR_TRAIL, WorldLayers
 import type { WorldLayersPalette } from './worldLayers';
 
 const PALETTE: WorldLayersPalette = {
-  ground: '#0f1b21',
-  line: '#22343e',
   ink: '#dbe6ea',
   trail: '#2fd6b8',
   fleetB: '#9be26b',
@@ -311,6 +309,31 @@ describe('WorldLayers3D — Signals, Stigmergy, Ore deposits & Base markers', ()
       cellPx: 12,
     });
     expect(baseOnlySnap.liveLinkCount).toBe(0);
+
+    // Explicit View Fleet filtering on live-link radii: viewFleet = 0 includes Fleet 0's live link,
+    // while a multi-fleet setup with a second fleet excludes Fleet 0 when viewing Fleet 1.
+    const multiIdx = LEVELS.findIndex((l) => l.fleets && l.fleets.some((f) => !f.opponent));
+    const multiLevel = { ...LEVELS[multiIdx], board: { reach: 10, cost: 0 } };
+    const multiSim = createSim(multiLevel, { ...withDefaults(multiLevel), board: 'live' }, levelSeed(multiIdx));
+    multiSim.fleets[0].cfg.board = 'live';
+    multiSim.fleets[1].cfg.board = 'base';
+    const vf0Snap = layers.update(multiSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: 0,
+      cellPx: 12,
+    });
+    expect(vf0Snap.liveLinkCount).toBe(1);
+    expect(vf0Snap.liveLinks[0].fleet).toBe(0);
+    const vf1Snap = layers.update(multiSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: 1,
+      cellPx: 12,
+    });
+    expect(vf1Snap.liveLinkCount).toBe(0);
   });
 
   it('projects Ore deposits and dropped Ore clusters scaled by remaining Ore with strict View Fleet Visibility', () => {
@@ -531,5 +554,44 @@ describe('WorldLayers3D — Signals, Stigmergy, Ore deposits & Base markers', ()
       cellPx: 12,
     });
     expect(crossSnap.beaconLinkCount).toBe(0);
+
+    // View Fleet Visibility filtering: Fleet B's planted Beacon pair on unseen cells is hidden from Fleet 0 view.
+    const bAgents = multiSim.agents.filter((a) => a.fleet === 1);
+    expect(bAgents.length).toBeGreaterThanOrEqual(2);
+    // Find two adjacent cells unseen by Fleet 0.
+    let bx = -1;
+    let by = -1;
+    for (let y = 1; y < multiSim.grid.h - 1 && bx < 0; y++) {
+      for (let x = 1; x < multiSim.grid.w - 2; x++) {
+        if (!multiSim.fleets[0].seen[multiSim.grid.idx(x, y)] && !multiSim.fleets[0].seen[multiSim.grid.idx(x + 1, y)]) {
+          bx = x;
+          by = y;
+          break;
+        }
+      }
+    }
+    expect(bx).toBeGreaterThanOrEqual(0);
+    bAgents[0].state = 'planted';
+    bAgents[0].x = bx;
+    bAgents[0].y = by;
+    bAgents[1].state = 'planted';
+    bAgents[1].x = bx + 1;
+    bAgents[1].y = by;
+    const f0HiddenSnap = layers.update(multiSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: 0,
+      cellPx: 12,
+    });
+    expect(f0HiddenSnap.beaconLinkCount).toBe(0);
+    const f1VisibleSnap = layers.update(multiSim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: 1,
+      cellPx: 12,
+    });
+    expect(f1VisibleSnap.beaconLinkCount).toBe(1);
   });
 });

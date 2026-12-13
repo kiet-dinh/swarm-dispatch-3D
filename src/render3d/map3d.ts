@@ -103,7 +103,7 @@ const FIT_ANGLE_EPS = 0.03;
 const BEACON_HALO_SPIN = 1.4;
 const TAU = Math.PI * 2;
 
-/** Reusable dynamic LineSegments pool that grows on demand and avoids per-frame allocations. */
+/** Reusable dynamic LineSegments pool with cumulative dash distances and zero per-frame allocations. */
 class DynamicLinePool {
   readonly line: LineSegments;
   readonly material: LineBasicMaterial | LineDashedMaterial;
@@ -112,6 +112,7 @@ class DynamicLinePool {
   private readonly useVertexColors: boolean;
   private posBuf = new Float32Array(0);
   private colBuf = new Float32Array(0);
+  private distBuf = new Float32Array(0);
   private vertexCount = 0;
 
   constructor(scene: Scene, material: LineBasicMaterial | LineDashedMaterial, dashed: boolean, useVertexColors: boolean) {
@@ -127,16 +128,22 @@ class DynamicLinePool {
   private ensureVertices(neededVerts: number): void {
     const neededFloats = neededVerts * 3;
     if (neededFloats <= this.posBuf.length) return;
-    const nextFloats = Math.max(neededFloats, this.posBuf.length * 2, 192);
-    const nextPos = new Float32Array(nextFloats);
+    const nextVerts = Math.max(neededVerts, (this.posBuf.length / 3) * 2, 64);
+    const nextPos = new Float32Array(nextVerts * 3);
     nextPos.set(this.posBuf);
     this.posBuf = nextPos;
     this.geo.setAttribute('position', new BufferAttribute(this.posBuf, 3));
     if (this.useVertexColors) {
-      const nextCol = new Float32Array(nextFloats);
+      const nextCol = new Float32Array(nextVerts * 3);
       nextCol.set(this.colBuf);
       this.colBuf = nextCol;
       this.geo.setAttribute('color', new BufferAttribute(this.colBuf, 3));
+    }
+    if (this.dashed) {
+      const nextDist = new Float32Array(nextVerts);
+      nextDist.set(this.distBuf);
+      this.distBuf = nextDist;
+      this.geo.setAttribute('lineDistance', new BufferAttribute(this.distBuf, 1));
     }
   }
 
@@ -144,9 +151,19 @@ class DynamicLinePool {
     this.vertexCount = 0;
   }
 
-  pushSegment(x1: number, y1: number, z1: number, x2: number, y2: number, z2: number, color?: Color): void {
+  pushSegment(
+    x1: number,
+    y1: number,
+    z1: number,
+    x2: number,
+    y2: number,
+    z2: number,
+    color?: Color,
+    startDist = 0,
+  ): number {
     this.ensureVertices(this.vertexCount + 2);
-    const o = this.vertexCount * 3;
+    const v0 = this.vertexCount;
+    const o = v0 * 3;
     this.posBuf[o] = x1;
     this.posBuf[o + 1] = y1;
     this.posBuf[o + 2] = z1;
@@ -161,7 +178,13 @@ class DynamicLinePool {
       this.colBuf[o + 4] = color.g;
       this.colBuf[o + 5] = color.b;
     }
+    const endDist = startDist + Math.hypot(x2 - x1, y2 - y1, z2 - z1);
+    if (this.dashed) {
+      this.distBuf[v0] = startDist;
+      this.distBuf[v0 + 1] = endDist;
+    }
     this.vertexCount += 2;
+    return endDist;
   }
 
   pushRect(cx: number, y: number, cz: number, halfExtent: number, color?: Color): void {
@@ -169,20 +192,22 @@ class DynamicLinePool {
     const x1 = cx + halfExtent;
     const z0 = cz - halfExtent;
     const z1 = cz + halfExtent;
-    this.pushSegment(x0, y, z0, x1, y, z0, color);
-    this.pushSegment(x1, y, z0, x1, y, z1, color);
-    this.pushSegment(x1, y, z1, x0, y, z1, color);
-    this.pushSegment(x0, y, z1, x0, y, z0, color);
+    let d = 0;
+    d = this.pushSegment(x0, y, z0, x1, y, z0, color, d);
+    d = this.pushSegment(x1, y, z0, x1, y, z1, color, d);
+    d = this.pushSegment(x1, y, z1, x0, y, z1, color, d);
+    this.pushSegment(x0, y, z1, x0, y, z0, color, d);
   }
 
   pushCircle(cx: number, y: number, cz: number, radius: number, segments: number, color?: Color): void {
     let prevX = cx + radius;
     let prevZ = cz;
+    let d = 0;
     for (let i = 1; i <= segments; i++) {
       const a = (i / segments) * TAU;
       const nx = cx + Math.cos(a) * radius;
       const nz = cz + Math.sin(a) * radius;
-      this.pushSegment(prevX, y, prevZ, nx, y, nz, color);
+      d = this.pushSegment(prevX, y, prevZ, nx, y, nz, color, d);
       prevX = nx;
       prevZ = nz;
     }
@@ -199,7 +224,8 @@ class DynamicLinePool {
       if (colAttr) colAttr.needsUpdate = true;
     }
     if (this.dashed) {
-      this.line.computeLineDistances();
+      const distAttr = this.geo.getAttribute('lineDistance');
+      if (distAttr) distAttr.needsUpdate = true;
     }
   }
 
@@ -207,6 +233,58 @@ class DynamicLinePool {
     scene.remove(this.line);
     this.geo.dispose();
     this.material.dispose();
+  }
+}
+
+/** Reusable grow-on-demand InstancedMesh wrapper with clean disposal. */
+class DynamicInstancedPool {
+  mesh: InstancedMesh | null = null;
+  private capacity = 0;
+  private readonly scene: Scene;
+  private readonly geo: PlaneGeometry | DodecahedronGeometry | RingGeometry | SphereGeometry;
+  private readonly mat: MeshBasicMaterial | MeshStandardMaterial;
+  private readonly minCap: number;
+  private readonly castShadow: boolean;
+
+  constructor(
+    scene: Scene,
+    geo: PlaneGeometry | DodecahedronGeometry | RingGeometry | SphereGeometry,
+    mat: MeshBasicMaterial | MeshStandardMaterial,
+    minCap: number,
+    castShadow: boolean,
+  ) {
+    this.scene = scene;
+    this.geo = geo;
+    this.mat = mat;
+    this.minCap = minCap;
+    this.castShadow = castShadow;
+  }
+
+  ensure(needed: number): { mesh: InstancedMesh; recreated: boolean } {
+    if (this.mesh && needed <= this.capacity) {
+      return { mesh: this.mesh, recreated: false };
+    }
+    if (this.mesh) {
+      this.scene.remove(this.mesh);
+      this.mesh.dispose();
+    }
+    this.capacity = Math.max(this.minCap, Math.ceil(needed * 1.5));
+    const mesh = new InstancedMesh(this.geo, this.mat, this.capacity);
+    mesh.castShadow = this.castShadow;
+    mesh.receiveShadow = this.castShadow;
+    mesh.frustumCulled = false;
+    mesh.count = 0;
+    this.scene.add(mesh);
+    this.mesh = mesh;
+    return { mesh, recreated: true };
+  }
+
+  dispose(): void {
+    if (!this.mesh) return;
+    this.scene.remove(this.mesh);
+    this.mesh.dispose();
+    this.mesh = null;
+    this.capacity = 0;
   }
 }
 
@@ -537,65 +615,18 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     tracker.add(() => mat.dispose());
   }
 
-  let scentCapacity = 0;
-  let scentMesh: InstancedMesh | null = null;
-  let wearCapacity = 0;
-  let wearMesh: InstancedMesh | null = null;
-  let surveyCapacity = 0;
-  let surveyMesh: InstancedMesh | null = null;
+  const scentPool = new DynamicInstancedPool(scene, scentGeo, scentMat, 256, false);
+  const wearPool = new DynamicInstancedPool(scene, wearGeo, wearMat, 256, false);
+  const surveyPool = new DynamicInstancedPool(scene, surveyGeo, surveyMat, 256, false);
+  const oreChunkPool = new DynamicInstancedPool(scene, oreChunkGeo, oreChunkMat, 128, true);
+  const pingRingPool = new DynamicInstancedPool(scene, pingRingGeo, pingRingMat, 32, false);
+  const pingDomePool = new DynamicInstancedPool(scene, pingDomeGeo, pingDomeMat, 32, false);
   let lastSurveyCount = -1;
   let lastSurveyRef: Float32Array | null = null;
-  let oreChunkCapacity = 0;
-  let oreChunkMesh: InstancedMesh | null = null;
-  let pingCapacity = 0;
-  let pingRingMesh: InstancedMesh | null = null;
-  let pingDomeMesh: InstancedMesh | null = null;
 
-  const disposeWorldInstancedPools = () => {
-    for (const mesh of [scentMesh, wearMesh, surveyMesh, oreChunkMesh, pingRingMesh, pingDomeMesh]) {
-      if (!mesh) continue;
-      scene.remove(mesh);
-      mesh.dispose();
-    }
-    scentMesh = null;
-    wearMesh = null;
-    surveyMesh = null;
-    oreChunkMesh = null;
-    pingRingMesh = null;
-    pingDomeMesh = null;
-    scentCapacity = 0;
-    wearCapacity = 0;
-    surveyCapacity = 0;
-    oreChunkCapacity = 0;
-    pingCapacity = 0;
-    lastSurveyCount = -1;
-    lastSurveyRef = null;
-  };
-  tracker.add(disposeWorldInstancedPools);
-
-  const ensureDynamicPool = (
-    current: InstancedMesh | null,
-    currentCap: number,
-    needed: number,
-    geo: PlaneGeometry | DodecahedronGeometry | RingGeometry | SphereGeometry,
-    mat: MeshBasicMaterial | MeshStandardMaterial,
-    minCap: number,
-    castShadow: boolean,
-  ): { mesh: InstancedMesh; cap: number } => {
-    if (current && needed <= currentCap) return { mesh: current, cap: currentCap };
-    if (current) {
-      scene.remove(current);
-      current.dispose();
-    }
-    const nextCap = Math.max(minCap, Math.ceil(needed * 1.5));
-    const mesh = new InstancedMesh(geo, mat, nextCap);
-    mesh.castShadow = castShadow;
-    mesh.receiveShadow = castShadow;
-    mesh.frustumCulled = false;
-    mesh.count = 0;
-    scene.add(mesh);
-    return { mesh, cap: nextCap };
-  };
+  for (const pool of [scentPool, wearPool, surveyPool, oreChunkPool, pingRingPool, pingDomePool]) {
+    tracker.add(() => pool.dispose());
+  }
 
   // Batched dynamic line pools for Base footprints, Common Picture live-links, deposit perimeters, and Beacon links.
   const baseSolidLines = new DynamicLinePool(scene, new LineBasicMaterial({ vertexColors: true }), false, true);
@@ -844,66 +875,59 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
   const applyWorldLayersSnapshot = (snap: WorldLayersSnapshot) => {
     // 1. Fleet scent trails (Signals).
-    if (snap.scentCount > 0 || scentMesh) {
+    if (snap.scentCount > 0 || scentPool.mesh) {
       if (snap.scentCount > 0) {
-        const res = ensureDynamicPool(scentMesh, scentCapacity, snap.scentCount, scentGeo, scentMat, 256, false);
-        scentMesh = res.mesh;
-        scentCapacity = res.cap;
+        const { mesh } = scentPool.ensure(snap.scentCount);
         scratchScale.set(1, 1, 1);
         for (let i = 0; i < snap.scentCount; i++) {
           const o = i * 4;
           scratchPos.set(snap.scentData[o], SCENT_Y, snap.scentData[o + 1]);
           scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
-          scentMesh.setMatrixAt(i, scratchMat);
+          mesh.setMatrixAt(i, scratchMat);
           const alpha = snap.scentData[o + 2];
           const slot = snap.scentData[o + 3];
           const base = slot === SCENT_COLOR_DANGER ? dangerColor : slot === SCENT_COLOR_FLEET_B ? fleetBColor : trailColor;
           scratchColor.copy(base).multiplyScalar(alpha);
-          scentMesh.setColorAt(i, scratchColor);
+          mesh.setColorAt(i, scratchColor);
         }
       }
-      if (scentMesh) finalizeInstancedMesh(scentMesh, snap.scentCount, true);
+      if (scentPool.mesh) finalizeInstancedMesh(scentPool.mesh, snap.scentCount, true);
     }
 
     // 2. Worn paths (Stigmergy).
-    if (snap.wearCount > 0 || wearMesh) {
+    if (snap.wearCount > 0 || wearPool.mesh) {
       if (snap.wearCount > 0) {
-        const res = ensureDynamicPool(wearMesh, wearCapacity, snap.wearCount, wearGeo, wearMat, 256, false);
-        wearMesh = res.mesh;
-        wearCapacity = res.cap;
+        const { mesh } = wearPool.ensure(snap.wearCount);
         scratchScale.set(1, 1, 1);
         for (let i = 0; i < snap.wearCount; i++) {
           const o = i * 3;
           scratchPos.set(snap.wearData[o], WEAR_Y, snap.wearData[o + 1]);
           scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
-          wearMesh.setMatrixAt(i, scratchMat);
+          mesh.setMatrixAt(i, scratchMat);
           scratchColor.copy(groundColor).lerp(lineColor, snap.wearData[o + 2]);
-          wearMesh.setColorAt(i, scratchColor);
+          mesh.setColorAt(i, scratchColor);
         }
       }
-      if (wearMesh) finalizeInstancedMesh(wearMesh, snap.wearCount, true);
+      if (wearPool.mesh) finalizeInstancedMesh(wearPool.mesh, snap.wearCount, true);
     }
 
     // 3. Survey grid markers (rebuilt only when grid dimensions change).
     if (snap.showSurveyGrid && snap.surveyCount > 0) {
-      const res = ensureDynamicPool(surveyMesh, surveyCapacity, snap.surveyCount, surveyGeo, surveyMat, 256, false);
-      const recreated = res.mesh !== surveyMesh;
-      surveyMesh = res.mesh;
-      surveyCapacity = res.cap;
+      const { mesh, recreated } = surveyPool.ensure(snap.surveyCount);
       if (recreated || snap.surveyCount !== lastSurveyCount || snap.surveyCoords !== lastSurveyRef) {
         scratchScale.set(1, 1, 1);
         for (let i = 0; i < snap.surveyCount; i++) {
           scratchPos.set(snap.surveyCoords[i * 2], SURVEY_Y, snap.surveyCoords[i * 2 + 1]);
           scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
-          surveyMesh.setMatrixAt(i, scratchMat);
+          mesh.setMatrixAt(i, scratchMat);
         }
-        finalizeInstancedMesh(surveyMesh, snap.surveyCount, false);
+        finalizeInstancedMesh(mesh, snap.surveyCount, false);
         lastSurveyCount = snap.surveyCount;
         lastSurveyRef = snap.surveyCoords;
       }
-      surveyMesh.visible = true;
-    } else if (surveyMesh) {
-      surveyMesh.visible = false;
+      mesh.visible = true;
+    } else if (surveyPool.mesh) {
+      surveyPool.mesh.visible = false;
     }
 
     // 4. Base footprints (solid player/allied, dashed Rival).
@@ -944,11 +968,9 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     depositActiveLines.commit();
     depositDepletedLines.commit();
 
-    if (snap.oreChunkCount > 0 || oreChunkMesh) {
+    if (snap.oreChunkCount > 0 || oreChunkPool.mesh) {
       if (snap.oreChunkCount > 0) {
-        const res = ensureDynamicPool(oreChunkMesh, oreChunkCapacity, snap.oreChunkCount, oreChunkGeo, oreChunkMat, 128, true);
-        oreChunkMesh = res.mesh;
-        oreChunkCapacity = res.cap;
+        const { mesh } = oreChunkPool.ensure(snap.oreChunkCount);
         for (let i = 0; i < snap.oreChunkCount; i++) {
           const o = i * 4;
           const s = snap.oreChunkData[o + 2];
@@ -956,41 +978,38 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
           scratchQuat.setFromAxisAngle(scratchUp, snap.oreChunkData[o + 3]);
           scratchScale.set(s, s, s);
           scratchMat.compose(scratchPos, scratchQuat, scratchScale);
-          oreChunkMesh.setMatrixAt(i, scratchMat);
+          mesh.setMatrixAt(i, scratchMat);
         }
       }
-      if (oreChunkMesh) finalizeInstancedMesh(oreChunkMesh, snap.oreChunkCount, false);
+      if (oreChunkPool.mesh) finalizeInstancedMesh(oreChunkPool.mesh, snap.oreChunkCount, false);
     }
 
     // 7. Radio ping Signals (expanding translucent rings & domes).
-    if (snap.radioPingCount > 0 || pingRingMesh || pingDomeMesh) {
+    if (snap.radioPingCount > 0 || pingRingPool.mesh || pingDomePool.mesh) {
       if (snap.radioPingCount > 0) {
-        const rRes = ensureDynamicPool(pingRingMesh, pingCapacity, snap.radioPingCount, pingRingGeo, pingRingMat, 32, false);
-        const dRes = ensureDynamicPool(pingDomeMesh, pingCapacity, snap.radioPingCount, pingDomeGeo, pingDomeMat, 32, false);
-        pingRingMesh = rRes.mesh;
-        pingDomeMesh = dRes.mesh;
-        pingCapacity = Math.min(rRes.cap, dRes.cap);
+        const { mesh: ringMesh } = pingRingPool.ensure(snap.radioPingCount);
+        const { mesh: domeMesh } = pingDomePool.ensure(snap.radioPingCount);
 
         for (let i = 0; i < snap.radioPingCount; i++) {
           const p = snap.radioPings[i];
           scratchPos.set(p.wx, PING_RING_Y, p.wz);
           scratchScale.set(p.radius, 1, p.radius);
           scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
-          pingRingMesh.setMatrixAt(i, scratchMat);
+          ringMesh.setMatrixAt(i, scratchMat);
           scratchColor.set(p.color).multiplyScalar(p.opacity);
-          pingRingMesh.setColorAt(i, scratchColor);
+          ringMesh.setColorAt(i, scratchColor);
 
           const domeHeight = Math.min(2.5, p.radius * 0.22);
           scratchPos.set(p.wx, PING_DOME_Y, p.wz);
           scratchScale.set(p.radius, domeHeight, p.radius);
           scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
-          pingDomeMesh.setMatrixAt(i, scratchMat);
+          domeMesh.setMatrixAt(i, scratchMat);
           scratchColor.set(p.color).multiplyScalar(p.opacity * 0.22);
-          pingDomeMesh.setColorAt(i, scratchColor);
+          domeMesh.setColorAt(i, scratchColor);
         }
       }
-      if (pingRingMesh) finalizeInstancedMesh(pingRingMesh, snap.radioPingCount, true);
-      if (pingDomeMesh) finalizeInstancedMesh(pingDomeMesh, snap.radioPingCount, true);
+      if (pingRingPool.mesh) finalizeInstancedMesh(pingRingPool.mesh, snap.radioPingCount, true);
+      if (pingDomePool.mesh) finalizeInstancedMesh(pingDomePool.mesh, snap.radioPingCount, true);
     }
 
     // 8. Planted Beacon network links (Signals).
