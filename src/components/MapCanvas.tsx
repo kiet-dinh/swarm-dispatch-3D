@@ -216,6 +216,9 @@ export function MapCanvas({ simRef, selectedId, viewFleet = null, onSelect, draw
         viewFleetRef: viewRef,
         drawEveryMsRef: drawEveryRef,
         initialCamera2D: camRef.current,
+        onResize: (w, h) => {
+          sizeRef.current = { w, h };
+        },
         onZoomChange: (nextZoom, isFit) => {
           setZoom((z) => (Math.abs(z - nextZoom) > 0.01 ? nextZoom : z));
           setIsFit3d(isFit);

@@ -247,16 +247,16 @@ export function camera3dTo2d(
 }
 
 /**
- * Mirror 2D's `sameStart` rule: rule edits before the mission starts (tick 0 on the same level)
- * preserve camera framing; mission switches, resets after ticks, or new maps reset to Fit.
+ * Mirror 2D's `sameStart` rule: rule edits before the mission starts (tick 0 on the same level and seed)
+ * preserve camera framing; mission switches, resets after ticks, or new maps (new seed) reset to Fit.
  */
 export function shouldPreserveCameraOnSimChange(prev: Sim | null, next: Sim): boolean {
-  return Boolean(prev && prev.level === next.level && prev.tick === 0 && next.tick === 0);
+  return Boolean(prev && prev.level === next.level && prev.seed === next.seed && prev.tick === 0 && next.tick === 0);
 }
 
 /** Tracks GPU allocations, controls, observers, and DOM listeners for clean LIFO disposal. */
 export class DisposalTracker {
-  private items: Array<{ label: string; dispose: () => void }> = [];
+  private items: Array<() => void> = [];
   private _disposedCount = 0;
 
   get activeCount(): number {
@@ -267,16 +267,16 @@ export class DisposalTracker {
     return this._disposedCount;
   }
 
-  add(label: string, dispose: () => void): void {
-    this.items.push({ label, dispose });
+  add(dispose: () => void): void {
+    this.items.push(dispose);
   }
 
   disposeAll(): void {
     while (this.items.length > 0) {
-      const item = this.items.pop()!;
+      const dispose = this.items.pop()!;
       this._disposedCount++;
       try {
-        item.dispose();
+        dispose();
       } catch {
         // Keep cleaning up remaining GPU/DOM resources even if one throws.
       }

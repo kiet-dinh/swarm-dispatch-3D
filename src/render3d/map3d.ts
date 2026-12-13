@@ -47,6 +47,7 @@ export interface Map3DOptions {
   viewFleetRef: MutableRefObject<number | null>;
   drawEveryMsRef: MutableRefObject<number>;
   initialCamera2D: Camera;
+  onResize: (w: number, h: number) => void;
   onZoomChange: (zoom: number, isFit: boolean) => void;
   onSimReset: () => void;
   onFallback: (reason: string) => void;
@@ -70,7 +71,7 @@ const FIT_ANGLE_EPS = 0.03;
  * Strictly read-only with respect to `Sim`. Disposes all GPU resources and listeners on `dispose()`.
  */
 export function mountMap3D(options: Map3DOptions): Map3DHandle {
-  const { container, simRef, viewFleetRef, drawEveryMsRef, initialCamera2D, onZoomChange, onSimReset, onFallback } = options;
+  const { container, simRef, viewFleetRef, drawEveryMsRef, initialCamera2D, onResize, onZoomChange, onSimReset, onFallback } = options;
   const sim0 = simRef.current!;
   const tracker = new DisposalTracker();
 
@@ -89,10 +90,10 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   dom.className = 'map3d-canvas';
   dom.setAttribute('aria-label', '3D simulation map. Left-drag to pan, right-drag or Shift-drag to orbit and tilt, scroll or pinch to zoom.');
   container.appendChild(dom);
-  tracker.add('canvas-dom', () => {
+  tracker.add(() => {
     if (dom.parentElement === container) container.removeChild(dom);
   });
-  tracker.add('renderer', () => {
+  tracker.add(() => {
     renderer.dispose();
   });
 
@@ -110,12 +111,12 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   controls.maxPolarAngle = MAX_POLAR_ANGLE;
   controls.mouseButtons = { LEFT: MOUSE.PAN, MIDDLE: MOUSE.DOLLY, RIGHT: MOUSE.ROTATE };
   controls.touches = { ONE: TOUCH.PAN, TWO: TOUCH.DOLLY_ROTATE };
-  tracker.add('controls', () => controls.dispose());
+  tracker.add(() => controls.dispose());
 
   // Lighting: directional key light with PCF shadows + hemisphere night-survey fill.
   const hemiLight = new HemisphereLight('#9ab8c9', palette.bg, 0.9);
   scene.add(hemiLight);
-  tracker.add('hemi-light', () => hemiLight.dispose());
+  tracker.add(() => hemiLight.dispose());
 
   const keyLight = new DirectionalLight('#e6f0f5', 1.45);
   keyLight.castShadow = true;
@@ -124,7 +125,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   keyLight.shadow.normalBias = 0.02;
   scene.add(keyLight);
   scene.add(keyLight.target);
-  tracker.add('key-light', () => keyLight.dispose());
+  tracker.add(() => keyLight.dispose());
 
   // Ground plane (resized per map grid).
   const groundGeo = new PlaneGeometry(1, 1);
@@ -133,8 +134,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const groundMesh = new Mesh(groundGeo, groundMat);
   groundMesh.receiveShadow = true;
   scene.add(groundMesh);
-  tracker.add('ground-geo', () => groundGeo.dispose());
-  tracker.add('ground-mat', () => groundMat.dispose());
+  tracker.add(() => groundGeo.dispose());
+  tracker.add(() => groundMat.dispose());
 
   // Shared terrain geometries & materials (reused across map resizes).
   const rockGeo = new BoxGeometry(1, ROCK_HEIGHT, 1);
@@ -144,12 +145,12 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const fogGeo = new PlaneGeometry(1, 1);
   fogGeo.rotateX(-Math.PI / 2);
   const fogMat = new MeshBasicMaterial({ color: palette.fog });
-  tracker.add('rock-geo', () => rockGeo.dispose());
-  tracker.add('rock-mat', () => rockMat.dispose());
-  tracker.add('rubble-geo', () => rubbleGeo.dispose());
-  tracker.add('rubble-mat', () => rubbleMat.dispose());
-  tracker.add('fog-geo', () => fogGeo.dispose());
-  tracker.add('fog-mat', () => fogMat.dispose());
+  tracker.add(() => rockGeo.dispose());
+  tracker.add(() => rockMat.dispose());
+  tracker.add(() => rubbleGeo.dispose());
+  tracker.add(() => rubbleMat.dispose());
+  tracker.add(() => fogGeo.dispose());
+  tracker.add(() => fogMat.dispose());
 
   let poolCapacity = 0;
   let rockMesh: InstancedMesh | null = null;
@@ -157,24 +158,17 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   let fogMesh: InstancedMesh | null = null;
 
   const disposePools = () => {
-    if (rockMesh) {
-      scene.remove(rockMesh);
-      rockMesh.dispose();
-      rockMesh = null;
+    for (const mesh of [rockMesh, rubbleMesh, fogMesh]) {
+      if (!mesh) continue;
+      scene.remove(mesh);
+      mesh.dispose();
     }
-    if (rubbleMesh) {
-      scene.remove(rubbleMesh);
-      rubbleMesh.dispose();
-      rubbleMesh = null;
-    }
-    if (fogMesh) {
-      scene.remove(fogMesh);
-      fogMesh.dispose();
-      fogMesh = null;
-    }
+    rockMesh = null;
+    rubbleMesh = null;
+    fogMesh = null;
     poolCapacity = 0;
   };
-  tracker.add('terrain-pools', disposePools);
+  tracker.add(disposePools);
 
   const ensurePools = (capacity: number) => {
     if (capacity <= poolCapacity && rockMesh && rubbleMesh && fogMesh) return;
@@ -339,11 +333,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     cameraDirty = true;
   };
   controls.addEventListener('change', onControlsChange);
-  tracker.add('controls-change', () => controls.removeEventListener('change', onControlsChange));
+  tracker.add(() => controls.removeEventListener('change', onControlsChange));
 
   const onContextMenu = (e: MouseEvent) => e.preventDefault();
   dom.addEventListener('contextmenu', onContextMenu);
-  tracker.add('contextmenu-listener', () => dom.removeEventListener('contextmenu', onContextMenu));
+  tracker.add(() => dom.removeEventListener('contextmenu', onContextMenu));
 
   const resize = () => {
     const s = simRef.current;
@@ -352,6 +346,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     const w = container.clientWidth || 800;
     const h = (w * g.h) / g.w;
     size = { w, h };
+    onResize(w, h);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(w, h, false);
     dom.style.width = '100%';
@@ -375,7 +370,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
   const ro = new ResizeObserver(resize);
   ro.observe(container);
-  tracker.add('resize-observer', () => ro.disconnect());
+  tracker.add(() => ro.disconnect());
 
   // WebGL context loss handling: attempt brief recovery, otherwise fall back cleanly to 2D.
   let contextLost = false;
@@ -388,7 +383,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       contextLostTimer = null;
     }
   };
-  tracker.add('context-timer', clearContextTimer);
+  tracker.add(clearContextTimer);
 
   const onContextLost = (e: Event) => {
     e.preventDefault();
@@ -410,14 +405,14 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
   dom.addEventListener('webglcontextlost', onContextLost);
   dom.addEventListener('webglcontextrestored', onContextRestored);
-  tracker.add('webgl-context-listeners', () => {
+  tracker.add(() => {
     dom.removeEventListener('webglcontextlost', onContextLost);
     dom.removeEventListener('webglcontextrestored', onContextRestored);
   });
 
   const timer = new Timer();
   timer.connect(document);
-  tracker.add('timer', () => timer.dispose());
+  tracker.add(() => timer.dispose());
 
   const terrainCache = new TerrainCache3D();
   let lastSim: Sim | null = sim0;
@@ -431,6 +426,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     if (contextLost) return;
 
     timer.update(timestamp);
+    const dt = timer.getDelta();
     const s = simRef.current;
     if (!s) return;
 
@@ -447,9 +443,9 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       cameraDirty = true;
     }
 
-    controls.update();
+    controls.update(dt);
     clampControlsTarget();
-    reportZoomState();
+    if (cameraDirty) reportZoomState();
 
     const vf = viewFleetRef.current;
     const viewChanged = vf !== lastViewFleet;
@@ -477,7 +473,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   }
   renderer.render(scene, camera);
   raf = requestAnimationFrame(frame);
-  tracker.add('raf', () => cancelAnimationFrame(raf));
+  tracker.add(() => cancelAnimationFrame(raf));
 
   return {
     zoomBy(factor: number) {

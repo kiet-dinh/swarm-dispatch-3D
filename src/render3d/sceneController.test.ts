@@ -188,13 +188,15 @@ describe('2D <-> 3D camera sync and lifecycle', () => {
     expect(tooFlat.distance).toBeGreaterThan(0.01);
   });
 
-  it('preserves 3D framing on sameStart rule edits at tick 0 and resets on mission switch or reset after ticks', () => {
+  it('preserves 3D framing on sameStart rule edits at tick 0 and resets on mission switch, new map, or reset after ticks', () => {
     const s0 = createSim(LEVELS[0], withDefaults(LEVELS[0]), levelSeed(0));
     const s0Edited = createSim(LEVELS[0], withDefaults(LEVELS[0]), levelSeed(0));
+    const s0NewMap = createSim(LEVELS[0], withDefaults(LEVELS[0]), levelSeed(0) + 1);
     const s1 = createSim(LEVELS[1], withDefaults(LEVELS[1]), levelSeed(1));
 
     expect(shouldPreserveCameraOnSimChange(null, s0)).toBe(false);
     expect(shouldPreserveCameraOnSimChange(s0, s0Edited)).toBe(true);
+    expect(shouldPreserveCameraOnSimChange(s0, s0NewMap)).toBe(false);
     expect(shouldPreserveCameraOnSimChange(s0, s1)).toBe(false);
 
     step(s0);
@@ -207,13 +209,13 @@ describe('resource disposal tracking and read-only Sim invariant', () => {
     const tracker = new DisposalTracker();
     const order: string[] = [];
 
-    tracker.add('renderer', () => order.push('renderer'));
-    tracker.add('geometry', () => order.push('geometry'));
-    tracker.add('controls', () => {
+    tracker.add(() => order.push('renderer'));
+    tracker.add(() => order.push('geometry'));
+    tracker.add(() => {
       order.push('controls');
       throw new Error('simulated cleanup error');
     });
-    tracker.add('listener', () => order.push('listener'));
+    tracker.add(() => order.push('listener'));
 
     expect(tracker.activeCount).toBe(4);
     expect(tracker.disposedCount).toBe(0);
