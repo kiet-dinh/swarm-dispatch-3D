@@ -12,7 +12,6 @@ import {
   pickRadiusCells,
   stepFollowCamera3d,
 } from './interaction';
-import type { SelectionPalette } from './interaction';
 
 const PALETTE: AgentPalette = {
   scout: '#56b4e9',
@@ -152,11 +151,6 @@ describe('hybrid click-to-select picking', () => {
   });
 });
 
-const SEL_PALETTE: SelectionPalette = {
-  ink: '#e5edf2',
-  radio: '#4cc9f0',
-};
-
 describe('3D selection overlay state', () => {
   it('computes highlight ring, vision radius, radio reach when radio enabled, and target line from Read-Only Mirror pose', () => {
     const radioLevelIdx = LEVELS.findIndex((l) => withDefaults(l).comm === 'radio');
@@ -177,7 +171,7 @@ describe('3D selection overlay state', () => {
     const snap = mirror.update(sim, PALETTE, { dtMs: 16, speed: 1, running: false, viewFleet: null });
     const mirrored = snap.agents.slice(0, snap.count).find((p) => p.id === targetAgent!.id)!;
 
-    const overlay = computeSelectionOverlay(sim, snap, targetAgent!.id, SEL_PALETTE, 12);
+    const overlay = computeSelectionOverlay(sim, snap, targetAgent!.id, 12);
     expect(overlay).not.toBeNull();
     expect(overlay!.agentId).toBe(targetAgent!.id);
     expect(overlay!.wx).toBeCloseTo(mirrored.wx, 6);
@@ -185,11 +179,9 @@ describe('3D selection overlay state', () => {
     expect(overlay!.ringRadius).toBeCloseTo(0.7, 6);
     expect(overlay!.visionRadius).toBe(vision(targetAgent!));
     expect(overlay!.radioRadius).toBe(reach(sim, targetAgent!));
-    expect(overlay!.ringColor).toBe(SEL_PALETTE.ink);
-    expect(overlay!.radioColor).toBe(SEL_PALETTE.radio);
 
     const expectedTarget = cellToWorld(targetAgent!.target!.x + 0.5, targetAgent!.target!.y + 0.5, sim.grid);
-    expect(overlay!.target).toEqual(expectedTarget);
+    expect(overlay!.target).toEqual({ wx: expectedTarget.x, wz: expectedTarget.z });
 
     // Strictly read-only: Sim agent rx/ry untouched.
     expect(targetAgent!.rx).toBe(rxBefore);
@@ -203,7 +195,7 @@ describe('3D selection overlay state', () => {
     const a = sim.agents[0];
     expect(cfgOf(sim, a).comm).toBe('silent');
 
-    const overlay = computeSelectionOverlay(sim, snap, a.id, SEL_PALETTE, 5);
+    const overlay = computeSelectionOverlay(sim, snap, a.id, 5);
     expect(overlay).not.toBeNull();
     expect(overlay!.radioRadius).toBeNull();
     // Zoomed out (cellPx = 5): ringRadius expands to 6 / 5 = 1.2 cells matching 2D max(c * 0.7, 6).
@@ -219,9 +211,9 @@ describe('3D selection overlay state', () => {
     const mirror = new AgentMirror3D();
     const snap = mirror.update(sim, PALETTE, { dtMs: 0, speed: 1, running: false, viewFleet: 0 });
 
-    expect(computeSelectionOverlay(sim, snap, null, SEL_PALETTE, 10)).toBeNull();
-    expect(computeSelectionOverlay(sim, snap, 999999, SEL_PALETTE, 10)).toBeNull();
-    expect(computeSelectionOverlay(sim, snap, hiddenRival!.id, SEL_PALETTE, 10)).toBeNull();
+    expect(computeSelectionOverlay(sim, snap, null, 10)).toBeNull();
+    expect(computeSelectionOverlay(sim, snap, 999999, 10)).toBeNull();
+    expect(computeSelectionOverlay(sim, snap, hiddenRival!.id, 10)).toBeNull();
   });
 });
 

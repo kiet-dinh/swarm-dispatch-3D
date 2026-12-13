@@ -255,9 +255,6 @@ export function MapCanvas({
         onSimReset: () => {
           setFollow(false);
         },
-        onMinimapJump: () => {
-          setFollow(false);
-        },
         onFallback: (reason) => {
           showNotice(reason);
           setMode('2d');

@@ -34,11 +34,6 @@ export interface HybridPickParams {
   cellPx: number;
 }
 
-export interface SelectionPalette {
-  ink: string;
-  radio: string;
-}
-
 export interface SelectionOverlayState {
   agentId: number;
   wx: number;
@@ -48,11 +43,7 @@ export interface SelectionOverlayState {
   /** Radio-reach radius in cells when the Agent's Fleet has radio enabled, otherwise null. */
   radioRadius: number | null;
   /** Centered 3D world position of the Agent's active Ore deposit target, or null. */
-  target: { x: number; z: number } | null;
-  ringColor: string;
-  visionColor: string;
-  radioColor: string;
-  targetColor: string;
+  target: WorldPoint2D | null;
 }
 
 /** Look up a visible Agent in the Read-Only Mirror snapshot by ID. */
@@ -113,7 +104,6 @@ export function computeSelectionOverlay(
   s: Sim,
   snapshot: Pick<AgentFrameSnapshot, 'agents' | 'count'>,
   selectedId: number | null,
-  palette: SelectionPalette,
   cellPx: number,
 ): SelectionOverlayState | null {
   if (selectedId == null) return null;
@@ -123,7 +113,8 @@ export function computeSelectionOverlay(
   if (!projected) return null;
 
   const radioRadius = cfgOf(s, sel).comm === 'radio' ? reach(s, sel) : null;
-  const target = sel.target ? cellToWorld(sel.target.x + 0.5, sel.target.y + 0.5, s.grid) : null;
+  const targetWorld = sel.target ? cellToWorld(sel.target.x + 0.5, sel.target.y + 0.5, s.grid) : null;
+  const target: WorldPoint2D | null = targetWorld ? { wx: targetWorld.x, wz: targetWorld.z } : null;
 
   return {
     agentId: sel.id,
@@ -133,10 +124,6 @@ export function computeSelectionOverlay(
     visionRadius: vision(sel),
     radioRadius,
     target,
-    ringColor: palette.ink,
-    visionColor: palette.ink,
-    radioColor: palette.radio,
-    targetColor: palette.ink,
   };
 }
 

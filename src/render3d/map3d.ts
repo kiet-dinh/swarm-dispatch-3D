@@ -93,7 +93,6 @@ export interface Map3DOptions {
   onSelect: (id: number | null) => void;
   onCancelFollow: () => void;
   onSimReset: () => void;
-  onMinimapJump?: () => void;
   onFallback: (reason: string) => void;
 }
 
@@ -384,7 +383,6 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     onSelect,
     onCancelFollow,
     onSimReset,
-    onMinimapJump,
     onFallback,
   } = options;
   const sim0 = simRef.current!;
@@ -1274,7 +1272,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     selectionRadioLines.begin();
     selectionTargetLines.begin();
 
-    const overlay = computeSelectionOverlay(s, agentSnap, selectedId, palette, cellPx);
+    const overlay = computeSelectionOverlay(s, agentSnap, selectedId, cellPx);
     if (overlay) {
       selectionRingLines.pushCircle(overlay.wx, SELECTION_Y, overlay.wz, overlay.ringRadius, 36);
       selectionVisionLines.pushCircle(overlay.wx, SELECTION_Y, overlay.wz, overlay.visionRadius, 64);
@@ -1286,9 +1284,9 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
           overlay.wx,
           SELECTION_TARGET_Y,
           overlay.wz,
-          overlay.target.x,
+          overlay.target.wx,
           SELECTION_TARGET_Y,
-          overlay.target.z,
+          overlay.target.wz,
         );
       }
     }
@@ -1325,6 +1323,10 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     // 1. Direct 3D Agent mesh raycast hit against visible InstancedMesh pools.
     let directHitAgentId: number | null = null;
     if (pickTargets.length > 0) {
+      for (let i = 0; i < pickTargets.length; i++) {
+        // Invalidate cached boundingSphere so moved or newly spawned instances are never culled by stale bounds.
+        pickTargets[i].boundingSphere = null;
+      }
       pickHits.length = 0;
       raycaster.intersectObjects(pickTargets, false, pickHits);
       for (let i = 0; i < pickHits.length; i++) {
@@ -1377,7 +1379,6 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
         followZoomIn = false;
         applyPose(applyMinimapJump(pose, hit, size.w, size.h, s.grid));
         reportZoomState();
-        onMinimapJump?.();
         onCancelFollow();
         return;
       }
@@ -1553,7 +1554,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
     controls.update(dt);
     clampControlsTarget();
-    if (cameraDirty) reportZoomState();
+    if (cameraDirty && !followZoomIn) reportZoomState();
 
     accumulatedDtMs += dt * 1000;
 
@@ -1593,6 +1594,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     if (follow && selId != null) {
       const target = findProjectedAgent(agentSnap, selId);
       if (target) {
+        const wasZoomingIn = followZoomIn;
         const nextPose = stepFollowCamera3d(getCurrentPose(), target, {
           dtSec: Math.min(0.1, frameDtMs / 1000),
           width: size.w,
@@ -1604,7 +1606,9 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
           followZoomIn = false;
         }
         applyPose(nextPose);
-        reportZoomState();
+        if (wasZoomingIn && !followZoomIn) {
+          reportZoomState();
+        }
       }
     }
 
