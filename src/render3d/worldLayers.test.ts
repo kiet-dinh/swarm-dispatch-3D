@@ -760,4 +760,24 @@ describe('WorldLayers3D — Diorama 3D crystalline Ore & Base stations', () => {
     expect(rivalBase.fill).toBe(0);
     expect(rivalBase.alarm).toBe(0);
   });
+
+  it('dims the alarm strobe as fleet.alarm decays and turns it off below 0.05, since the Sim only halves it, never zeroes it', () => {
+    const { level, idx } = levelById('first-light');
+    const sim = createSim(level, withDefaults(level), levelSeed(idx));
+    const layers = new WorldLayers3D();
+    const peak = (alarm: number) => {
+      sim.fleets[0].alarm = alarm;
+      let most = 0;
+      for (let k = 0; k < 40; k++) most = Math.max(most, layers.update(sim, PALETTE, { ...opts, dtMs: 40 }).bases[0].alarm);
+      return most;
+    };
+    // A residue far below one hurt mark, as left by exponential decay: off.
+    expect(peak(1e-6)).toBe(0);
+    expect(peak(0.04)).toBe(0);
+    // Fading: the strobe is weaker than at full alarm, but still on.
+    const faint = peak(0.2);
+    expect(faint).toBeGreaterThan(0);
+    expect(faint).toBeLessThanOrEqual(0.2 + 1e-9);
+    expect(peak(2)).toBeGreaterThan(0.9);
+  });
 });

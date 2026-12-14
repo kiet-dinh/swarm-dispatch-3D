@@ -39,7 +39,7 @@ export interface ProjectedBase {
   color: string;
   /** 0..1: how full the Diorama 3D Ore hopper stands (`baseFill`). */
   fill: number;
-  /** 0 with no alarm; while `fleet.alarm > 0`, a 0.25..1 strobe pulse (frozen on Pause). */
+  /** 0 below ALARM_FLOOR; above it, a strobe pulse scaled by `min(1, fleet.alarm)` (frozen on Pause). */
   alarm: number;
 }
 
@@ -177,6 +177,9 @@ function fadeShare(s: Sim): number {
   return 1 + (low - 1) * Math.min(1, t / Math.max(1, e.fadeFor));
 }
 
+/** Alarm below this (about two minutes after one hurt hauler, at a 30 s half-life) no longer lights the strobe. */
+const ALARM_FLOOR = 0.05;
+
 /** Births' worth of Ore in store that fills the hopper, on missions where the colony grows. */
 const HOPPER_FULL_BIRTHS = 6;
 
@@ -257,9 +260,13 @@ export class WorldLayers3D {
     this.surveyTotal = total;
   }
 
+  /**
+   * The Sim halves `fleet.alarm` on its half-life but never zeroes it, so the strobe fades with it (full from one
+   * hurt mark's worth up) and goes dark below ALARM_FLOOR.
+   */
   private alarmPulse(f: Fleet): number {
-    if (!(f.alarm > 0)) return 0;
-    return pulse(0.25, this.ambientSec, 7.5, f.id * 2.1);
+    if (!(f.alarm >= ALARM_FLOOR)) return 0;
+    return Math.min(1, f.alarm) * pulse(0.25, this.ambientSec, 7.5, f.id * 2.1);
   }
 
   private writeOreChunk(offset: number, wx: number, wz: number, scale: number, yaw: number): number {

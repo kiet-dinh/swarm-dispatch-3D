@@ -29,19 +29,23 @@ export interface SurfaceMaps {
 
 const TEXTURE_SIZE = 128;
 
-/** Lattice value noise that wraps every `period` cells, so the texture tiles seamlessly. */
-function valueNoise(x: number, y: number, period: number, salt: number): number {
+/**
+ * Lattice value noise that wraps every `periodX` cells across and `periodY` cells down, so the texture tiles
+ * seamlessly. Each period must equal the lattice frequency along its axis.
+ */
+function valueNoise(x: number, y: number, periodX: number, periodY: number, salt: number): number {
   const x0 = Math.floor(x);
   const y0 = Math.floor(y);
   const fx = x - x0;
   const fy = y - y0;
   const sx = fx * fx * (3 - 2 * fx);
   const sy = fy * fy * (3 - 2 * fy);
-  const wrap = (v: number) => ((v % period) + period) % period;
-  const a = cellHash(wrap(x0), wrap(y0), salt);
-  const b = cellHash(wrap(x0 + 1), wrap(y0), salt);
-  const c = cellHash(wrap(x0), wrap(y0 + 1), salt);
-  const d = cellHash(wrap(x0 + 1), wrap(y0 + 1), salt);
+  const wrapX = (v: number) => ((v % periodX) + periodX) % periodX;
+  const wrapY = (v: number) => ((v % periodY) + periodY) % periodY;
+  const a = cellHash(wrapX(x0), wrapY(y0), salt);
+  const b = cellHash(wrapX(x0 + 1), wrapY(y0), salt);
+  const c = cellHash(wrapX(x0), wrapY(y0 + 1), salt);
+  const d = cellHash(wrapX(x0 + 1), wrapY(y0 + 1), salt);
   return a + (b - a) * sx + (c - a) * sy + (a - b - c + d) * sx * sy;
 }
 
@@ -51,7 +55,7 @@ function fbm(u: number, v: number, basePeriod: number, octaves: number, salt: nu
   let norm = 0;
   let period = basePeriod;
   for (let o = 0; o < octaves; o++) {
-    sum += amp * valueNoise(u * period, v * period, period, salt + o * 17);
+    sum += amp * valueNoise(u * period, v * period, period, period, salt + o * 17);
     norm += amp;
     amp *= 0.5;
     period *= 2;
@@ -70,7 +74,7 @@ function surfaceHeight(kind: SurfaceKind, size: number): Float32Array {
       if (kind === 'regolith') {
         // Fine dusty grain with scattered pebbles.
         const grain = fbm(u, v, 8, 4, 11);
-        const pebble = valueNoise(u * 32, v * 32, 32, 29);
+        const pebble = valueNoise(u * 32, v * 32, 32, 32, 29);
         value = grain * 0.75 + (pebble > 0.82 ? (pebble - 0.82) * 2.5 : 0);
       } else if (kind === 'strata') {
         // Horizontal basalt bands, warped by noise, with chisel grain.
@@ -79,7 +83,7 @@ function surfaceHeight(kind: SurfaceKind, size: number): Float32Array {
         value = bands * 0.6 + fbm(u, v, 16, 3, 53) * 0.4;
       } else {
         // Brushed metal: streaks along u, with panel seams every quarter tile.
-        const streak = valueNoise(u * 4, v * 96, 4, 67) * 0.6 + valueNoise(u * 8, v * 192, 8, 71) * 0.4;
+        const streak = valueNoise(u * 4, v * 96, 4, 96, 67) * 0.6 + valueNoise(u * 8, v * 192, 8, 192, 71) * 0.4;
         const seamU = Math.abs((u * 4) % 1 - 0.5) > 0.47 ? -0.35 : 0;
         const seamV = Math.abs((v * 4) % 1 - 0.5) > 0.47 ? -0.35 : 0;
         value = 0.55 + streak * 0.3 + seamU + seamV;

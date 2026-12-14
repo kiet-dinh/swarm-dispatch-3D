@@ -711,6 +711,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
     // Brushed armour plates on the mechs too.
     if (armor) {
+      // three.js multiplies roughness by the map's green channel, and the armour map already carries the 0.42 base.
+      mechMat.roughness = 1;
       mechMat.roughnessMap = armor.roughnessMap;
       mechMat.normalMap = armor.normalMap;
       mechMat.normalScale.set(0.45, 0.45);
