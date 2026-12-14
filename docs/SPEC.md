@@ -105,8 +105,8 @@ for architectural decisions.
 
 ## Next Wave: Diorama 3D (`3D+`) Mode — Spec #12
 See [GLOSSARY.md](../GLOSSARY.md) (**Tactical 3D**, **Diorama 3D**, **Cosmetic Physics**, **Selective Bloom**) and [docs/adr/0003-diorama-3d-mode-mechs-and-bloom.md](./adr/0003-diorama-3d-mode-mechs-and-bloom.md).
-- [ ] **#13** (Phase B, frontier) — `2D | 3D | 3D+` mode switcher, live preset swap & stylized miniature mech Agents
-- [ ] **#14** (Phase A1) — Diorama 3D procedural PBR terrain, 3-point night-survey lighting, 3D Base stations & crystalline Ore
-- [ ] **#15** (Phase A2, blocked by #14) — Optional single-pass Selective Bloom (`Bloom` toggle & GPU fallback)
-- [ ] **#16** (Phase C, blocked by #13) — Cosmetic Physics: spring-damper mech motion, gravity cave-in Rubble rockfalls, sparks & storm wind
-- [ ] **#17** (Phase D, blocked by #13) — Ride-along Chase Cam, damped transitions, 3D hover reticle, parabolic Beacon arcs & animated scent ribbons
+- [x] **#13** (Phase B) — `2D | 3D | 3D+` mode switcher, live preset swap & stylized miniature mech Agents (merged in PR #19, `93fa8c3`; `map3d` lazy chunk `662.32 kB` / `169.68 kB` gzip; 2D entry `506.24 kB` / `160.08 kB` gzip; all CI jobs green)
+- [x] **#14** (Phase A1) — Diorama 3D procedural PBR terrain, 3-point night-survey lighting, 3D Base stations & crystalline Ore (merged in PR #21, `0dc9f0f`, after Gemini 4 Neon review; `map3d` lazy chunk `676.75 kB` / `174.71 kB` gzip; 2D entry `506.25 kB` / `160.08 kB` gzip, unchanged vs `main`; 210/210 `test:fast` + all CI jobs green)
+- [ ] **#15** (Phase A2, frontier) — Optional single-pass Selective Bloom (`Bloom` toggle & GPU fallback)
+- [ ] **#16** (Phase C, frontier) — Cosmetic Physics: spring-damper mech motion, gravity cave-in Rubble rockfalls, sparks & storm wind
+- [ ] **#17** (Phase D, frontier) — Ride-along Chase Cam, damped transitions, 3D hover reticle, parabolic Beacon arcs & animated scent ribbons
