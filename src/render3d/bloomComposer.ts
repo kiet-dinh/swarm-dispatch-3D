@@ -4,6 +4,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import type { Map3DStyle } from './map3d';
 
 /** Luminance above which the bloom high-pass lets a pixel glow. Above 1.0, so nothing lit normally blooms. */
 export const BLOOM_THRESHOLD = 1.05;
@@ -51,7 +52,7 @@ export interface SelectiveBloomOptions {
  */
 export class SelectiveBloom {
   private readonly opts: SelectiveBloomOptions;
-  private style: 'tactical' | 'diorama' = 'tactical';
+  private style: Map3DStyle = 'tactical';
   private enabled = false;
   /** Bloom gave up on this GPU; it stays off until the player turns it on again. */
   private failed = false;
@@ -67,7 +68,7 @@ export class SelectiveBloom {
     return this.enabled && !this.failed && this.style === 'diorama';
   }
 
-  setStyle(style: 'tactical' | 'diorama'): void {
+  setStyle(style: Map3DStyle): void {
     this.style = style;
     if (!this.active) this.release();
   }
@@ -157,7 +158,13 @@ export function createBloomPipelineFactory(renderer: WebGLRenderer, scene: Scene
       composer.addPass(outputPass);
       composer.setPixelRatio(pixelRatio);
       composer.setSize(width, height);
-      assertComplete(renderer, [composer.renderTarget1, composer.renderTarget2, bloomPass.renderTargetBright]);
+      assertComplete(renderer, [
+        composer.renderTarget1,
+        composer.renderTarget2,
+        bloomPass.renderTargetBright,
+        ...bloomPass.renderTargetsHorizontal,
+        ...bloomPass.renderTargetsVertical,
+      ]);
     } catch (err) {
       dispose();
       throw err;

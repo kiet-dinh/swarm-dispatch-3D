@@ -504,6 +504,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   /** Whether glow accents are lifted to HDR this frame: only while bloom actually runs. */
   let glowOn = false;
   const scratchGlow = new Color();
+  /** Lift a glow accent's colour to HDR, in place, while bloom runs; otherwise leave it as drawn. */
+  const liftGlow = (c: Color): Color => (glowOn ? c.multiplyScalar(glowGain(c)) : c);
 
   // Lighting: directional key light with PCF shadows + hemisphere night-survey fill.
   const hemiLight = new HemisphereLight('#9ab8c9', palette.bg, 0.9);
@@ -1285,9 +1287,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
               scratchScale.set(1, 1, 1);
               scratchRigMat.compose(scratchPos, scratchQuat, scratchScale);
               pools.beaconHalo.setMatrixAt(haloCount, scratchRigMat);
-              scratchGlow.copy(scratchColor);
-              if (glowOn) scratchGlow.multiplyScalar(glowGain(scratchGlow));
-              pools.beaconHalo.setColorAt(haloCount, scratchGlow);
+              pools.beaconHalo.setColorAt(haloCount, liftGlow(scratchGlow.copy(scratchColor)));
               haloCount++;
             }
             break;
@@ -1628,8 +1628,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
           ringMesh.setMatrixAt(i, scratchMat);
           scratchColor.set(p.color);
           // The dome's rim glows while bloom runs; the translucent dome itself stays soft.
-          if (glowOn) scratchColor.multiplyScalar(glowGain(scratchColor));
-          scratchColor.multiplyScalar(p.opacity);
+          liftGlow(scratchColor).multiplyScalar(p.opacity);
           ringMesh.setColorAt(i, scratchColor);
 
           const domeHeight = Math.min(2.5, p.radius * 0.22);
@@ -1734,9 +1733,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
             scratchScale.set(pulse, pulse, pulse);
             scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
             strobes.setMatrixAt(strobeCount, scratchMat);
-            scratchColor.copy(dangerColor);
-            if (glowOn) scratchColor.multiplyScalar(glowGain(scratchColor));
-            strobes.setColorAt(strobeCount, scratchColor.multiplyScalar(0.35 + 0.65 * b.alarm));
+            strobes.setColorAt(strobeCount, liftGlow(scratchColor.copy(dangerColor)).multiplyScalar(0.35 + 0.65 * b.alarm));
             strobeCount++;
           }
         }

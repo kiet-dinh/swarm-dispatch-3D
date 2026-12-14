@@ -185,7 +185,7 @@ export function createMechGeometries(): MechGeometryLibrary {
  * is above 0 (Selective Bloom running) they are lifted to at least that HDR luminance, as `glowGain` does,
  * so every role's visor clears the bloom threshold whatever its hue. Armour and joints never emit.
  */
-export function createMechMaterial(glowLuminance: { value: number } = { value: 0 }): MeshStandardMaterial {
+export function createMechMaterial(glowLuminance: { value: number }): MeshStandardMaterial {
   const material = new MeshStandardMaterial({
     color: 0xffffff,
     roughness: 0.42,
