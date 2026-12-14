@@ -22,6 +22,7 @@ import {
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
+  NoToneMapping,
   OctahedronGeometry,
   PCFShadowMap,
   PerspectiveCamera,
@@ -53,6 +54,7 @@ import type { AgentFrameSnapshot } from './agentMirror';
 import { AgentAnimation3D } from './agentAnimation';
 import type { AgentAnimationFrame } from './agentAnimation';
 import { createMechGeometries, createMechMaterial } from './roleGeometries';
+import { GLOW_LUMINANCE, SelectiveBloom, createBloomPipelineFactory, glowGain } from './bloomComposer';
 import {
   BASE_CORNER,
   HOPPER_FILL_HEIGHT,
@@ -105,6 +107,8 @@ export type Map3DStyle = 'tactical' | 'diorama';
 export interface Map3DOptions {
   container: HTMLElement;
   initialStyle: Map3DStyle;
+  /** The player's Bloom chip; Selective Bloom only ever runs in Diorama 3D. */
+  initialBloom: boolean;
   simRef: MutableRefObject<Sim | null>;
   viewFleetRef: MutableRefObject<number | null>;
   selectedIdRef: MutableRefObject<number | null>;
@@ -118,10 +122,13 @@ export interface Map3DOptions {
   onCancelFollow: () => void;
   onSimReset: () => void;
   onFallback: (reason: string) => void;
+  /** Selective Bloom could not run and rendering went direct; the 3D view itself carries on. */
+  onBloomFallback: (reason: string) => void;
 }
 
 export interface Map3DHandle {
   setStyle: (style: Map3DStyle) => void;
+  setBloom: (enabled: boolean) => void;
   zoomBy: (factor: number) => void;
   fit: () => void;
   getCamera2D: () => Camera;
@@ -129,6 +136,8 @@ export interface Map3DHandle {
 }
 
 const ROCK_HEIGHT = 0.85;
+/** Ore crystal emissive intensity, before Selective Bloom lifts a cluster's core shard to HDR. */
+const CRYSTAL_EMISSIVE = 0.55;
 const RUBBLE_HEIGHT = 0.65;
 const FOG_Y = 0.02;
 const WEAR_Y = 0.004;
@@ -410,6 +419,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const {
     container,
     initialStyle,
+    initialBloom,
     simRef,
     viewFleetRef,
     selectedIdRef,
@@ -423,6 +433,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     onCancelFollow,
     onSimReset,
     onFallback,
+    onBloomFallback,
   } = options;
   const sim0 = simRef.current!;
   let currentStyle: Map3DStyle = initialStyle;
@@ -435,6 +446,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     throw new Error('WebGL could not be initialized.');
   }
 
+  // Neutral: lit colours reach the screen as the live 2D CSS palette has them, with or without Selective Bloom.
+  renderer.toneMapping = NoToneMapping;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = PCFShadowMap;
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -476,6 +489,21 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   controls.mouseButtons = { LEFT: MOUSE.PAN, MIDDLE: MOUSE.DOLLY, RIGHT: MOUSE.ROTATE };
   controls.touches = { ONE: TOUCH.PAN, TWO: TOUCH.DOLLY_ROTATE };
   tracker.add(() => controls.dispose());
+
+  // Selective Bloom: one scene pass through EffectComposer, or straight to the screen. Disposed before the renderer.
+  const bloom = new SelectiveBloom({
+    create: createBloomPipelineFactory(renderer, scene, camera),
+    renderDirect: () => renderer.render(scene, camera),
+    onFallback: onBloomFallback,
+  });
+  bloom.setStyle(currentStyle);
+  bloom.setEnabled(initialBloom);
+  tracker.add(() => bloom.dispose());
+  /** HDR target the mech visors and spire tips are lifted to; 0 leaves them as drawn without bloom. */
+  const mechGlow = { value: 0 };
+  /** Whether glow accents are lifted to HDR this frame: only while bloom actually runs. */
+  let glowOn = false;
+  const scratchGlow = new Color();
 
   // Lighting: directional key light with PCF shadows + hemisphere night-survey fill.
   const hemiLight = new HemisphereLight('#9ab8c9', palette.bg, 0.9);
@@ -695,7 +723,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       metalness: 0.12,
       flatShading: true,
       emissive: palette.ore,
-      emissiveIntensity: 0.55,
+      emissiveIntensity: CRYSTAL_EMISSIVE,
     });
     emissiveFollowsColor(crystalMat, 'diorama-crystal-v1');
     const frameMat = new MeshStandardMaterial({
@@ -794,7 +822,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   // Per-instance colored materials use white base color so setColorAt applies exact palette hues.
   const agentMat = new MeshStandardMaterial({ color: 0xffffff, roughness: 0.52, metalness: 0.18 });
   const mechGeometries = createMechGeometries();
-  const mechMat = createMechMaterial();
+  const mechMat = createMechMaterial(mechGlow);
   const contactShadowGeo = createContactShadowGeometry();
   const contactShadowMat = new MeshBasicMaterial({
     color: 0x000000,
@@ -1257,7 +1285,9 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
               scratchScale.set(1, 1, 1);
               scratchRigMat.compose(scratchPos, scratchQuat, scratchScale);
               pools.beaconHalo.setMatrixAt(haloCount, scratchRigMat);
-              pools.beaconHalo.setColorAt(haloCount, scratchColor);
+              scratchGlow.copy(scratchColor);
+              if (glowOn) scratchGlow.multiplyScalar(glowGain(scratchGlow));
+              pools.beaconHalo.setColorAt(haloCount, scratchGlow);
               haloCount++;
             }
             break;
@@ -1596,7 +1626,10 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
           scratchScale.set(p.radius, 1, p.radius);
           scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
           ringMesh.setMatrixAt(i, scratchMat);
-          scratchColor.set(p.color).multiplyScalar(p.opacity);
+          scratchColor.set(p.color);
+          // The dome's rim glows while bloom runs; the translucent dome itself stays soft.
+          if (glowOn) scratchColor.multiplyScalar(glowGain(scratchColor));
+          scratchColor.multiplyScalar(p.opacity);
           ringMesh.setColorAt(i, scratchColor);
 
           const domeHeight = Math.min(2.5, p.radius * 0.22);
@@ -1629,6 +1662,13 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
   /** Ore crystal clusters and Base stations: drawn from the Visibility-gated world snapshot only. */
   const applyDioramaWorld = (assets: DioramaAssets, snap: WorldLayersSnapshot) => {
+    // The core shard of each cluster is lifted to HDR while bloom runs, scaled by its brightness so fading
+    // deposits dim out of the glow.
+    let coreGain = 1;
+    if (glowOn) {
+      scratchGlow.copy(assets.crystalMat.emissive).multiplyScalar(CRYSTAL_EMISSIVE);
+      coreGain = glowGain(scratchGlow);
+    }
     let shardTotal = 0;
     for (let i = 0; i < snap.crystalCount; i++) shardTotal += snap.crystals[i].shards;
     if (shardTotal > 0 || assets.crystals.mesh) {
@@ -1656,7 +1696,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
             scratchScale.set(width, height, width);
             scratchMat.compose(scratchPos, scratchQuat, scratchScale);
             mesh.setMatrixAt(n, scratchMat);
-            mesh.setColorAt(n, scratchColor.setScalar(glow));
+            mesh.setColorAt(n, scratchColor.setScalar(k === 0 ? glow * coreGain : glow));
             n++;
           }
         }
@@ -1694,7 +1734,9 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
             scratchScale.set(pulse, pulse, pulse);
             scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
             strobes.setMatrixAt(strobeCount, scratchMat);
-            strobes.setColorAt(strobeCount, scratchColor.copy(dangerColor).multiplyScalar(0.35 + 0.65 * b.alarm));
+            scratchColor.copy(dangerColor);
+            if (glowOn) scratchColor.multiplyScalar(glowGain(scratchColor));
+            strobes.setColorAt(strobeCount, scratchColor.multiplyScalar(0.35 + 0.65 * b.alarm));
             strobeCount++;
           }
         }
@@ -2033,6 +2075,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     onResize(w, h);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(w, h, false);
+    bloom.setSize(w, h, renderer.getPixelRatio());
     dom.style.width = '100%';
     dom.style.height = `${h}px`;
     hudOverlay.resize(w, h);
@@ -2075,6 +2118,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const onContextLost = (e: Event) => {
     e.preventDefault();
     contextLost = true;
+    bloom.contextLost();
     clearContextTimer();
     contextLostTimer = setTimeout(() => {
       if (!disposed && contextLost) {
@@ -2113,6 +2157,12 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   let lastSim: Sim | null = sim0;
   let accumulatedDtMs = 0;
   let raf = 0;
+
+  /** Glow accents follow whether bloom will run this frame, so with Bloom off they look exactly as before. */
+  const setGlow = () => {
+    glowOn = bloom.active;
+    mechGlow.value = glowOn ? GLOW_LUMINANCE : 0;
+  };
 
   const frame = (timestamp: number) => {
     if (disposed) return;
@@ -2212,13 +2262,14 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       cellPx,
     });
     accumulatedDtMs = 0;
+    setGlow();
     const animFrame = currentStyle === 'diorama' ? agentAnimation.update(agentSnap, { speed, running }) : null;
     applyAgentSnapshot(agentSnap, animFrame);
     applyWorldLayersSnapshot(worldSnap);
     applySelectionOverlay(s, agentSnap, selId, cellPx);
     billboardLabels.update(s, palette, vf, cellPx);
 
-    renderer.render(scene, camera);
+    bloom.render();
     hudOverlay.render(s, currentPose, currentZoom, vf, palette, size.w, size.h);
     throttle.markDrawn({ nowMs: now, sim: s, viewFleet: vf, selectedId: selId });
     cameraDirty = false;
@@ -2244,6 +2295,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     viewFleet: viewFleetRef.current,
     cellPx: initialCellPx,
   });
+  setGlow();
   const initialAnim = currentStyle === 'diorama'
     ? agentAnimation.update(initialAgents, { speed: speedRef.current, running: runningRef.current })
     : null;
@@ -2251,7 +2303,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   applyWorldLayersSnapshot(initialWorld);
   applySelectionOverlay(sim0, initialAgents, selectedIdRef.current, initialCellPx);
   billboardLabels.update(sim0, palette, viewFleetRef.current, initialCellPx);
-  renderer.render(scene, camera);
+  bloom.render();
   hudOverlay.render(sim0, initialPose, initialZoom, viewFleetRef.current, palette, size.w, size.h);
   throttle.markDrawn({ nowMs: performance.now(), sim: sim0, viewFleet: viewFleetRef.current, selectedId: selectedIdRef.current });
   raf = requestAnimationFrame(frame);
@@ -2269,8 +2321,13 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       }
       refreshAgentStyle();
       refreshWorldStyle();
+      bloom.setStyle(style);
       // Diorama terrain is only kept current while shown: rebuild it on the next frame.
       if (style === 'diorama') terrainCache.reset();
+      cameraDirty = true;
+    },
+    setBloom(enabled: boolean) {
+      bloom.setEnabled(enabled);
       cameraDirty = true;
     },
     zoomBy(factor: number) {

@@ -34,6 +34,11 @@ const DRAG_PX = 4;
 const STEP = 1.5;
 /** Zoom that Follow jumps to when the whole map is showing. */
 const FOLLOW_ZOOM = 2.5;
+/**
+ * The Bloom chip's setting for this page session: On on first entry into 3D+, kept across 2D, 3D and 3D+
+ * switches and remounts, and back to On on a fresh page load (never written to storage).
+ */
+let sessionBloom = true;
 /** How long a non-blocking WebGL fallback notice stays visible. */
 const NOTICE_MS = 5000;
 
@@ -80,6 +85,13 @@ export function MapCanvas({
   const is3D = mode !== '2d';
   const [loading3d, setLoading3d] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [bloom, setBloomState] = useState(sessionBloom);
+  const bloomRef = useRef(bloom);
+  bloomRef.current = bloom;
+  const setBloom = useCallback((on: boolean) => {
+    sessionBloom = on;
+    setBloomState(on);
+  }, []);
 
   const mod3dRef = useRef<Map3DModule | null>(null);
   const map3dRef = useRef<Map3DHandle | null>(null);
@@ -236,6 +248,7 @@ export function MapCanvas({
       handle = mod.mountMap3D({
         container: host,
         initialStyle: modeRef.current === '3d+' ? 'diorama' : 'tactical',
+        initialBloom: bloomRef.current,
         simRef,
         viewFleetRef: viewRef,
         selectedIdRef: selRef,
@@ -263,6 +276,10 @@ export function MapCanvas({
           showNotice(reason);
           setMode('2d');
         },
+        onBloomFallback: (reason) => {
+          showNotice(reason);
+          setBloom(false);
+        },
       });
     } catch {
       showNotice('WebGL is unavailable — switched back to 2D.');
@@ -288,12 +305,16 @@ export function MapCanvas({
       handle.dispose();
       map3dRef.current = null;
     };
-  }, [is3D, simRef, showNotice]);
+  }, [is3D, simRef, showNotice, setBloom]);
 
   useEffect(() => {
     if (!is3D) return;
     map3dRef.current?.setStyle(mode === '3d+' ? 'diorama' : 'tactical');
   }, [is3D, mode]);
+
+  useEffect(() => {
+    map3dRef.current?.setBloom(bloom);
+  }, [bloom]);
 
   // ---- pointer gestures (2D mode): drag to pan, pinch to zoom, click to select
 
@@ -454,6 +475,18 @@ export function MapCanvas({
             3D+
           </button>
         </div>
+        {mode === '3d+' && (
+          <div className="camctl" role="group" aria-label="Diorama effects">
+            <button
+              type="button"
+              aria-pressed={bloom}
+              title="Selective Bloom: soft glow on ore cores, visors, beacons, radio and alarms"
+              onClick={() => setBloom(!bloom)}
+            >
+              Bloom
+            </button>
+          </div>
+        )}
         <div className="camctl" role="group" aria-label="Map view">
           <button type="button" onClick={() => zoomBy(STEP)} disabled={atMax} aria-label="Zoom in">+</button>
           <button type="button" onClick={() => zoomBy(1 / STEP)} disabled={zoom <= 1.01} aria-label="Zoom out">−</button>
