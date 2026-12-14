@@ -180,7 +180,12 @@ export function createMechGeometries(): MechGeometryLibrary {
   };
 }
 
-export function createMechMaterial(): MeshStandardMaterial {
+/**
+ * The mech material. Its glow parts (visors, spire tips) emit at 1.6 x the role tint; while `glowLuminance.value`
+ * is above 0 (Selective Bloom running) they are lifted to at least that HDR luminance, as `glowGain` does,
+ * so every role's visor clears the bloom threshold whatever its hue. Armour and joints never emit.
+ */
+export function createMechMaterial(glowLuminance: { value: number }): MeshStandardMaterial {
   const material = new MeshStandardMaterial({
     color: 0xffffff,
     roughness: 0.42,
@@ -189,16 +194,18 @@ export function createMechMaterial(): MeshStandardMaterial {
     emissive: new Color().setRGB(1.6, 1.6, 1.6),
   });
   material.onBeforeCompile = (shader) => {
+    shader.uniforms.glowLuminance = glowLuminance;
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', '#include <common>\nattribute float glow;\nvarying float vGlow;')
       .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGlow = glow;');
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying float vGlow;')
+      .replace('#include <common>', '#include <common>\nvarying float vGlow;\nuniform float glowLuminance;')
       .replace(
         '#include <emissivemap_fragment>',
-        '#include <emissivemap_fragment>\n#ifdef USE_COLOR\ntotalEmissiveRadiance *= vColor.rgb * vGlow;\n#else\ntotalEmissiveRadiance *= vGlow;\n#endif',
+        '#include <emissivemap_fragment>\n#ifdef USE_COLOR\ntotalEmissiveRadiance *= vColor.rgb * vGlow;\n#else\ntotalEmissiveRadiance *= vGlow;\n#endif\n'
+          + 'if (vGlow > 0.0) totalEmissiveRadiance *= max(1.0, glowLuminance / max(luminance(totalEmissiveRadiance), 1e-3));',
       );
   };
-  material.customProgramCacheKey = () => 'diorama-mech-v1';
+  material.customProgramCacheKey = () => 'diorama-mech-v2';
   return material;
 }

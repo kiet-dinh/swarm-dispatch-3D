@@ -5,12 +5,14 @@ import {
   BufferAttribute,
   BufferGeometry,
   Color,
+  CustomBlending,
   CylinderGeometry,
   DirectionalLight,
   DodecahedronGeometry,
   DoubleSide,
   Euler,
   ExtrudeGeometry,
+  Float32BufferAttribute,
   Group,
   HemisphereLight,
   InstancedMesh,
@@ -19,9 +21,11 @@ import {
   LineSegments,
   MOUSE,
   Matrix4,
+  MaxEquation,
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
+  NoToneMapping,
   OctahedronGeometry,
   PCFShadowMap,
   PerspectiveCamera,
@@ -32,7 +36,6 @@ import {
   RingGeometry,
   Scene,
   Shape,
-  SphereGeometry,
   Spherical,
   TOUCH,
   Timer,
@@ -53,6 +56,7 @@ import type { AgentFrameSnapshot } from './agentMirror';
 import { AgentAnimation3D } from './agentAnimation';
 import type { AgentAnimationFrame } from './agentAnimation';
 import { createMechGeometries, createMechMaterial } from './roleGeometries';
+import { GLOW_LUMINANCE, SelectiveBloom, createBloomPipelineFactory, fadingGlowGain, glowGain } from './bloomComposer';
 import {
   BASE_CORNER,
   HOPPER_FILL_HEIGHT,
@@ -69,6 +73,7 @@ import {
 import type { SurfaceKind, SurfaceMaps } from './proceduralMaterials';
 import {
   CRYSTAL_MAX_SHARDS,
+  RADIO_PING_PEAK_OPACITY,
   SCENT_COLOR_DANGER,
   SCENT_COLOR_FLEET_B,
   WorldLayers3D,
@@ -105,6 +110,8 @@ export type Map3DStyle = 'tactical' | 'diorama';
 export interface Map3DOptions {
   container: HTMLElement;
   initialStyle: Map3DStyle;
+  /** The player's Bloom chip; Selective Bloom only ever runs in Diorama 3D. */
+  initialBloom: boolean;
   simRef: MutableRefObject<Sim | null>;
   viewFleetRef: MutableRefObject<number | null>;
   selectedIdRef: MutableRefObject<number | null>;
@@ -118,10 +125,13 @@ export interface Map3DOptions {
   onCancelFollow: () => void;
   onSimReset: () => void;
   onFallback: (reason: string) => void;
+  /** Selective Bloom could not run and rendering went direct; the 3D view itself carries on. */
+  onBloomFallback: (reason: string) => void;
 }
 
 export interface Map3DHandle {
   setStyle: (style: Map3DStyle) => void;
+  setBloom: (enabled: boolean) => void;
   zoomBy: (factor: number) => void;
   fit: () => void;
   getCamera2D: () => Camera;
@@ -129,6 +139,8 @@ export interface Map3DHandle {
 }
 
 const ROCK_HEIGHT = 0.85;
+/** Ore crystal emissive intensity, before Selective Bloom lifts a cluster's core shard to HDR. */
+const CRYSTAL_EMISSIVE = 0.55;
 const RUBBLE_HEIGHT = 0.65;
 const FOG_Y = 0.02;
 const WEAR_Y = 0.004;
@@ -137,8 +149,9 @@ const SURVEY_Y = 0.014;
 const DEPOSIT_RING_Y = 0.03;
 const LIVE_LINK_Y = 0.035;
 const BASE_Y = 0.04;
-const PING_DOME_Y = 0.02;
 const PING_RING_Y = 0.06;
+/** World width of a radio ping ring's band, the same at every radius (2D strokes a constant 1.5 px). */
+const PING_RING_WIDTH = 0.12;
 const SELECTION_Y = 0.055;
 const SELECTION_TARGET_Y = 0.12;
 const BEACON_LINK_Y = 0.42;
@@ -332,6 +345,57 @@ class DynamicInstancedPool {
   }
 }
 
+/**
+ * A radio ping ring: every vertex on the unit circle, with a `band` of -0.5 (inner edge) or +0.5 (outer edge).
+ * `createPingRingMaterial` widens the band in world units after the instance's radius scale, so the stroke
+ * keeps one width however far the ping has spread, rather than thickening into a band over the Agents.
+ */
+function createPingRingGeometry(segments = 64): BufferGeometry {
+  const positions = new Float32Array((segments + 1) * 2 * 3);
+  const bands = new Float32Array((segments + 1) * 2);
+  const index: number[] = [];
+  for (let i = 0; i <= segments; i++) {
+    const a = (i / segments) * TAU;
+    for (let k = 0; k < 2; k++) {
+      const v = i * 2 + k;
+      positions[v * 3] = Math.cos(a);
+      positions[v * 3 + 2] = Math.sin(a);
+      bands[v] = k === 0 ? -0.5 : 0.5;
+    }
+    if (i < segments) {
+      const v = i * 2;
+      index.push(v, v + 2, v + 1, v + 1, v + 2, v + 3);
+    }
+  }
+  const geo = new BufferGeometry();
+  geo.setAttribute('position', new BufferAttribute(positions, 3));
+  geo.setAttribute('band', new Float32BufferAttribute(bands, 1));
+  geo.setIndex(index);
+  return geo;
+}
+
+function createPingRingMaterial(): MeshBasicMaterial {
+  const mat = new MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    blending: AdditiveBlending,
+    depthWrite: false,
+    side: DoubleSide,
+  });
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.ringWidth = { value: PING_RING_WIDTH };
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float band;\nuniform float ringWidth;')
+      .replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\n#ifdef USE_INSTANCING\n'
+          + 'transformed.xz *= 1.0 + band * ringWidth / max(length(instanceMatrix[0].xyz), 1e-3);\n#endif',
+      );
+  };
+  mat.customProgramCacheKey = () => 'ping-ring-v1';
+  return mat;
+}
+
 function createScoutGeometry(): ExtrudeGeometry {
   const shape = new Shape();
   shape.moveTo(0.48, 0);
@@ -410,6 +474,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const {
     container,
     initialStyle,
+    initialBloom,
     simRef,
     viewFleetRef,
     selectedIdRef,
@@ -423,6 +488,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     onCancelFollow,
     onSimReset,
     onFallback,
+    onBloomFallback,
   } = options;
   const sim0 = simRef.current!;
   let currentStyle: Map3DStyle = initialStyle;
@@ -435,6 +501,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     throw new Error('WebGL could not be initialized.');
   }
 
+  // Neutral: lit colours reach the screen as the live 2D CSS palette has them, with or without Selective Bloom.
+  renderer.toneMapping = NoToneMapping;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = PCFShadowMap;
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -476,6 +544,23 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   controls.mouseButtons = { LEFT: MOUSE.PAN, MIDDLE: MOUSE.DOLLY, RIGHT: MOUSE.ROTATE };
   controls.touches = { ONE: TOUCH.PAN, TWO: TOUCH.DOLLY_ROTATE };
   tracker.add(() => controls.dispose());
+
+  // Selective Bloom: one scene pass through EffectComposer, or straight to the screen. Disposed before the renderer.
+  const bloom = new SelectiveBloom({
+    create: createBloomPipelineFactory(renderer, scene, camera),
+    renderDirect: () => renderer.render(scene, camera),
+    onFallback: onBloomFallback,
+  });
+  bloom.setStyle(currentStyle);
+  bloom.setEnabled(initialBloom);
+  tracker.add(() => bloom.dispose());
+  /** HDR target the mech visors and spire tips are lifted to; 0 leaves them as drawn without bloom. */
+  const mechGlow = { value: 0 };
+  /** Whether glow accents are lifted to HDR this frame: only while bloom actually runs. */
+  let glowOn = false;
+  const scratchGlow = new Color();
+  /** Lift a glow accent's colour to HDR, in place, while bloom runs; otherwise leave it as drawn. */
+  const liftGlow = (c: Color): Color => (glowOn ? c.multiplyScalar(glowGain(c)) : c);
 
   // Lighting: directional key light with PCF shadows + hemisphere night-survey fill.
   const hemiLight = new HemisphereLight('#9ab8c9', palette.bg, 0.9);
@@ -695,7 +780,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       metalness: 0.12,
       flatShading: true,
       emissive: palette.ore,
-      emissiveIntensity: 0.55,
+      emissiveIntensity: CRYSTAL_EMISSIVE,
     });
     emissiveFollowsColor(crystalMat, 'diorama-crystal-v1');
     const frameMat = new MeshStandardMaterial({
@@ -794,7 +879,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   // Per-instance colored materials use white base color so setColorAt applies exact palette hues.
   const agentMat = new MeshStandardMaterial({ color: 0xffffff, roughness: 0.52, metalness: 0.18 });
   const mechGeometries = createMechGeometries();
-  const mechMat = createMechMaterial();
+  const mechMat = createMechMaterial(mechGlow);
   const contactShadowGeo = createContactShadowGeometry();
   const contactShadowMat = new MeshBasicMaterial({
     color: 0x000000,
@@ -966,10 +1051,13 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   // Shared world-layer geometries & materials (Signals, Stigmergy, Ore deposits, survey grid).
   const scentGeo = new PlaneGeometry(0.86, 0.86);
   scentGeo.rotateX(-Math.PI / 2);
+  // Max, not additive: a trail brightens the ground to its own colour but never sums past it, so trails stay
+  // faithful to the palette and can never cross the Selective Bloom threshold in the half-float target.
   const scentMat = new MeshBasicMaterial({
     color: 0xffffff,
     transparent: true,
-    blending: AdditiveBlending,
+    blending: CustomBlending,
+    blendEquation: MaxEquation,
     depthWrite: false,
   });
   const wearGeo = new PlaneGeometry(1, 1);
@@ -980,28 +1068,14 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const surveyMat = new MeshBasicMaterial({ color: palette.line });
   const oreChunkGeo = new DodecahedronGeometry(0.16, 0);
   const oreChunkMat = new MeshStandardMaterial({ color: palette.ore, roughness: 0.35, metalness: 0.25 });
-  const pingRingGeo = new RingGeometry(0.94, 1.0, 32);
-  pingRingGeo.rotateX(-Math.PI / 2);
-  const pingRingMat = new MeshBasicMaterial({
-    color: 0xffffff,
-    transparent: true,
-    blending: AdditiveBlending,
-    depthWrite: false,
-    side: DoubleSide,
-  });
-  const pingDomeGeo = new SphereGeometry(1, 20, 10, 0, TAU, 0, Math.PI / 2);
-  const pingDomeMat = new MeshBasicMaterial({
-    color: 0xffffff,
-    transparent: true,
-    blending: AdditiveBlending,
-    depthWrite: false,
-    side: DoubleSide,
-  });
+  // Radio pings are thin rings only, as in 2D: no fill over the Agents inside them.
+  const pingRingGeo = createPingRingGeometry();
+  const pingRingMat = createPingRingMaterial();
 
-  for (const geo of [scentGeo, wearGeo, surveyGeo, oreChunkGeo, pingRingGeo, pingDomeGeo]) {
+  for (const geo of [scentGeo, wearGeo, surveyGeo, oreChunkGeo, pingRingGeo]) {
     tracker.add(() => geo.dispose());
   }
-  for (const mat of [scentMat, wearMat, surveyMat, oreChunkMat, pingRingMat, pingDomeMat]) {
+  for (const mat of [scentMat, wearMat, surveyMat, oreChunkMat, pingRingMat]) {
     tracker.add(() => mat.dispose());
   }
 
@@ -1010,11 +1084,10 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const surveyPool = new DynamicInstancedPool(scene, surveyGeo, surveyMat, 256, false);
   const oreChunkPool = new DynamicInstancedPool(scene, oreChunkGeo, oreChunkMat, 128, true);
   const pingRingPool = new DynamicInstancedPool(scene, pingRingGeo, pingRingMat, 32, false);
-  const pingDomePool = new DynamicInstancedPool(scene, pingDomeGeo, pingDomeMat, 32, false);
   let lastSurveyCount = -1;
   let lastSurveyRef: Float32Array | null = null;
 
-  for (const pool of [scentPool, wearPool, surveyPool, oreChunkPool, pingRingPool, pingDomePool]) {
+  for (const pool of [scentPool, wearPool, surveyPool, oreChunkPool, pingRingPool]) {
     tracker.add(() => pool.dispose());
   }
 
@@ -1257,7 +1330,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
               scratchScale.set(1, 1, 1);
               scratchRigMat.compose(scratchPos, scratchQuat, scratchScale);
               pools.beaconHalo.setMatrixAt(haloCount, scratchRigMat);
-              pools.beaconHalo.setColorAt(haloCount, scratchColor);
+              pools.beaconHalo.setColorAt(haloCount, liftGlow(scratchGlow.copy(scratchColor)));
               haloCount++;
             }
             break;
@@ -1584,11 +1657,10 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
     if (currentStyle === 'diorama' && dio) applyDioramaWorld(dio, snap);
 
-    // 7. Radio ping Signals (expanding translucent rings & domes).
-    if (snap.radioPingCount > 0 || pingRingPool.mesh || pingDomePool.mesh) {
+    // 7. Radio ping Signals (expanding thin rings).
+    if (snap.radioPingCount > 0 || pingRingPool.mesh) {
       if (snap.radioPingCount > 0) {
         const { mesh: ringMesh } = pingRingPool.ensure(snap.radioPingCount);
-        const { mesh: domeMesh } = pingDomePool.ensure(snap.radioPingCount);
 
         for (let i = 0; i < snap.radioPingCount; i++) {
           const p = snap.radioPings[i];
@@ -1596,20 +1668,13 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
           scratchScale.set(p.radius, 1, p.radius);
           scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
           ringMesh.setMatrixAt(i, scratchMat);
-          scratchColor.set(p.color).multiplyScalar(p.opacity);
-          ringMesh.setColorAt(i, scratchColor);
-
-          const domeHeight = Math.min(2.5, p.radius * 0.22);
-          scratchPos.set(p.wx, PING_DOME_Y, p.wz);
-          scratchScale.set(p.radius, domeHeight, p.radius);
-          scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
-          domeMesh.setMatrixAt(i, scratchMat);
-          scratchColor.set(p.color).multiplyScalar(p.opacity * 0.22);
-          domeMesh.setColorAt(i, scratchColor);
+          scratchColor.set(p.color);
+          // While bloom runs, a lone fresh ring blooms and fades out of the glow as it ages.
+          if (glowOn) scratchColor.multiplyScalar(fadingGlowGain(scratchColor, RADIO_PING_PEAK_OPACITY));
+          ringMesh.setColorAt(i, scratchColor.multiplyScalar(p.opacity));
         }
       }
       if (pingRingPool.mesh) finalizeInstancedMesh(pingRingPool.mesh, snap.radioPingCount, true);
-      if (pingDomePool.mesh) finalizeInstancedMesh(pingDomePool.mesh, snap.radioPingCount, true);
     }
 
     // 8. Planted Beacon network links (Signals).
@@ -1629,6 +1694,13 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
   /** Ore crystal clusters and Base stations: drawn from the Visibility-gated world snapshot only. */
   const applyDioramaWorld = (assets: DioramaAssets, snap: WorldLayersSnapshot) => {
+    // The core shard of each cluster is lifted to HDR while bloom runs, scaled by its brightness so fading
+    // deposits dim out of the glow.
+    let coreGain = 1;
+    if (glowOn) {
+      scratchGlow.copy(assets.crystalMat.emissive).multiplyScalar(CRYSTAL_EMISSIVE);
+      coreGain = glowGain(scratchGlow);
+    }
     let shardTotal = 0;
     for (let i = 0; i < snap.crystalCount; i++) shardTotal += snap.crystals[i].shards;
     if (shardTotal > 0 || assets.crystals.mesh) {
@@ -1656,7 +1728,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
             scratchScale.set(width, height, width);
             scratchMat.compose(scratchPos, scratchQuat, scratchScale);
             mesh.setMatrixAt(n, scratchMat);
-            mesh.setColorAt(n, scratchColor.setScalar(glow));
+            mesh.setColorAt(n, scratchColor.setScalar(k === 0 ? glow * coreGain : glow));
             n++;
           }
         }
@@ -1694,7 +1766,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
             scratchScale.set(pulse, pulse, pulse);
             scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
             strobes.setMatrixAt(strobeCount, scratchMat);
-            strobes.setColorAt(strobeCount, scratchColor.copy(dangerColor).multiplyScalar(0.35 + 0.65 * b.alarm));
+            strobes.setColorAt(strobeCount, liftGlow(scratchColor.copy(dangerColor)).multiplyScalar(0.35 + 0.65 * b.alarm));
             strobeCount++;
           }
         }
@@ -2033,6 +2105,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     onResize(w, h);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setSize(w, h, false);
+    bloom.setSize(w, h, renderer.getPixelRatio());
     dom.style.width = '100%';
     dom.style.height = `${h}px`;
     hudOverlay.resize(w, h);
@@ -2075,6 +2148,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const onContextLost = (e: Event) => {
     e.preventDefault();
     contextLost = true;
+    bloom.contextLost();
     clearContextTimer();
     contextLostTimer = setTimeout(() => {
       if (!disposed && contextLost) {
@@ -2113,6 +2187,12 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   let lastSim: Sim | null = sim0;
   let accumulatedDtMs = 0;
   let raf = 0;
+
+  /** Glow accents follow whether bloom will run this frame, so with Bloom off they look exactly as before. */
+  const setGlow = () => {
+    glowOn = bloom.active;
+    mechGlow.value = glowOn ? GLOW_LUMINANCE : 0;
+  };
 
   const frame = (timestamp: number) => {
     if (disposed) return;
@@ -2212,13 +2292,14 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       cellPx,
     });
     accumulatedDtMs = 0;
+    setGlow();
     const animFrame = currentStyle === 'diorama' ? agentAnimation.update(agentSnap, { speed, running }) : null;
     applyAgentSnapshot(agentSnap, animFrame);
     applyWorldLayersSnapshot(worldSnap);
     applySelectionOverlay(s, agentSnap, selId, cellPx);
     billboardLabels.update(s, palette, vf, cellPx);
 
-    renderer.render(scene, camera);
+    bloom.render();
     hudOverlay.render(s, currentPose, currentZoom, vf, palette, size.w, size.h);
     throttle.markDrawn({ nowMs: now, sim: s, viewFleet: vf, selectedId: selId });
     cameraDirty = false;
@@ -2244,6 +2325,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     viewFleet: viewFleetRef.current,
     cellPx: initialCellPx,
   });
+  setGlow();
   const initialAnim = currentStyle === 'diorama'
     ? agentAnimation.update(initialAgents, { speed: speedRef.current, running: runningRef.current })
     : null;
@@ -2251,7 +2333,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   applyWorldLayersSnapshot(initialWorld);
   applySelectionOverlay(sim0, initialAgents, selectedIdRef.current, initialCellPx);
   billboardLabels.update(sim0, palette, viewFleetRef.current, initialCellPx);
-  renderer.render(scene, camera);
+  bloom.render();
   hudOverlay.render(sim0, initialPose, initialZoom, viewFleetRef.current, palette, size.w, size.h);
   throttle.markDrawn({ nowMs: performance.now(), sim: sim0, viewFleet: viewFleetRef.current, selectedId: selectedIdRef.current });
   raf = requestAnimationFrame(frame);
@@ -2269,8 +2351,13 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       }
       refreshAgentStyle();
       refreshWorldStyle();
+      bloom.setStyle(style);
       // Diorama terrain is only kept current while shown: rebuild it on the next frame.
       if (style === 'diorama') terrainCache.reset();
+      cameraDirty = true;
+    },
+    setBloom(enabled: boolean) {
+      bloom.setEnabled(enabled);
       cameraDirty = true;
     },
     zoomBy(factor: number) {

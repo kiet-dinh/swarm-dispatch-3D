@@ -4,6 +4,9 @@ import type { Speed } from '../game/frame';
 import { isSnappedSpeed } from './agentMirror';
 
 /** Color slot identifiers packed into `scentData` so hot loops stay allocation-free. */
+/** A radio ping ring's opacity when fresh, as 2D draws it; it fades to 0 over the ping's life. */
+export const RADIO_PING_PEAK_OPACITY = 0.55;
+
 export const SCENT_COLOR_TRAIL = 0;
 export const SCENT_COLOR_FLEET_B = 1;
 export const SCENT_COLOR_DANGER = 2;
@@ -544,7 +547,7 @@ export class WorldLayers3D {
         slot.wx = p.x + 0.5 - halfW;
         slot.wz = p.y + 0.5 - halfH;
         slot.radius = p.r * (0.35 + 0.65 * age);
-        slot.opacity = 0.55 * (1 - age);
+        slot.opacity = RADIO_PING_PEAK_OPACITY * (1 - age);
         slot.age = age;
         slot.fleet = f.id;
         slot.color = color;
