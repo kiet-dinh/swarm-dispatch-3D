@@ -5,12 +5,14 @@ import {
   BufferAttribute,
   BufferGeometry,
   Color,
+  CustomBlending,
   CylinderGeometry,
   DirectionalLight,
   DodecahedronGeometry,
   DoubleSide,
   Euler,
   ExtrudeGeometry,
+  Float32BufferAttribute,
   Group,
   HemisphereLight,
   InstancedMesh,
@@ -19,6 +21,7 @@ import {
   LineSegments,
   MOUSE,
   Matrix4,
+  MaxEquation,
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
@@ -33,7 +36,6 @@ import {
   RingGeometry,
   Scene,
   Shape,
-  SphereGeometry,
   Spherical,
   TOUCH,
   Timer,
@@ -54,7 +56,7 @@ import type { AgentFrameSnapshot } from './agentMirror';
 import { AgentAnimation3D } from './agentAnimation';
 import type { AgentAnimationFrame } from './agentAnimation';
 import { createMechGeometries, createMechMaterial } from './roleGeometries';
-import { GLOW_LUMINANCE, SelectiveBloom, createBloomPipelineFactory, glowGain } from './bloomComposer';
+import { GLOW_LUMINANCE, SelectiveBloom, createBloomPipelineFactory, fadingGlowGain, glowGain } from './bloomComposer';
 import {
   BASE_CORNER,
   HOPPER_FILL_HEIGHT,
@@ -71,6 +73,7 @@ import {
 import type { SurfaceKind, SurfaceMaps } from './proceduralMaterials';
 import {
   CRYSTAL_MAX_SHARDS,
+  RADIO_PING_PEAK_OPACITY,
   SCENT_COLOR_DANGER,
   SCENT_COLOR_FLEET_B,
   WorldLayers3D,
@@ -146,8 +149,9 @@ const SURVEY_Y = 0.014;
 const DEPOSIT_RING_Y = 0.03;
 const LIVE_LINK_Y = 0.035;
 const BASE_Y = 0.04;
-const PING_DOME_Y = 0.02;
 const PING_RING_Y = 0.06;
+/** World width of a radio ping ring's band, the same at every radius (2D strokes a constant 1.5 px). */
+const PING_RING_WIDTH = 0.12;
 const SELECTION_Y = 0.055;
 const SELECTION_TARGET_Y = 0.12;
 const BEACON_LINK_Y = 0.42;
@@ -339,6 +343,57 @@ class DynamicInstancedPool {
     this.mesh = null;
     this.capacity = 0;
   }
+}
+
+/**
+ * A radio ping ring: every vertex on the unit circle, with a `band` of -0.5 (inner edge) or +0.5 (outer edge).
+ * `createPingRingMaterial` widens the band in world units after the instance's radius scale, so the stroke
+ * keeps one width however far the ping has spread, rather than thickening into a band over the Agents.
+ */
+function createPingRingGeometry(segments = 64): BufferGeometry {
+  const positions = new Float32Array((segments + 1) * 2 * 3);
+  const bands = new Float32Array((segments + 1) * 2);
+  const index: number[] = [];
+  for (let i = 0; i <= segments; i++) {
+    const a = (i / segments) * TAU;
+    for (let k = 0; k < 2; k++) {
+      const v = i * 2 + k;
+      positions[v * 3] = Math.cos(a);
+      positions[v * 3 + 2] = Math.sin(a);
+      bands[v] = k === 0 ? -0.5 : 0.5;
+    }
+    if (i < segments) {
+      const v = i * 2;
+      index.push(v, v + 2, v + 1, v + 1, v + 2, v + 3);
+    }
+  }
+  const geo = new BufferGeometry();
+  geo.setAttribute('position', new BufferAttribute(positions, 3));
+  geo.setAttribute('band', new Float32BufferAttribute(bands, 1));
+  geo.setIndex(index);
+  return geo;
+}
+
+function createPingRingMaterial(): MeshBasicMaterial {
+  const mat = new MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    blending: AdditiveBlending,
+    depthWrite: false,
+    side: DoubleSide,
+  });
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.ringWidth = { value: PING_RING_WIDTH };
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float band;\nuniform float ringWidth;')
+      .replace(
+        '#include <begin_vertex>',
+        '#include <begin_vertex>\n#ifdef USE_INSTANCING\n'
+          + 'transformed.xz *= 1.0 + band * ringWidth / max(length(instanceMatrix[0].xyz), 1e-3);\n#endif',
+      );
+  };
+  mat.customProgramCacheKey = () => 'ping-ring-v1';
+  return mat;
 }
 
 function createScoutGeometry(): ExtrudeGeometry {
@@ -996,10 +1051,13 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   // Shared world-layer geometries & materials (Signals, Stigmergy, Ore deposits, survey grid).
   const scentGeo = new PlaneGeometry(0.86, 0.86);
   scentGeo.rotateX(-Math.PI / 2);
+  // Max, not additive: a trail brightens the ground to its own colour but never sums past it, so trails stay
+  // faithful to the palette and can never cross the Selective Bloom threshold in the half-float target.
   const scentMat = new MeshBasicMaterial({
     color: 0xffffff,
     transparent: true,
-    blending: AdditiveBlending,
+    blending: CustomBlending,
+    blendEquation: MaxEquation,
     depthWrite: false,
   });
   const wearGeo = new PlaneGeometry(1, 1);
@@ -1010,28 +1068,14 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const surveyMat = new MeshBasicMaterial({ color: palette.line });
   const oreChunkGeo = new DodecahedronGeometry(0.16, 0);
   const oreChunkMat = new MeshStandardMaterial({ color: palette.ore, roughness: 0.35, metalness: 0.25 });
-  const pingRingGeo = new RingGeometry(0.94, 1.0, 32);
-  pingRingGeo.rotateX(-Math.PI / 2);
-  const pingRingMat = new MeshBasicMaterial({
-    color: 0xffffff,
-    transparent: true,
-    blending: AdditiveBlending,
-    depthWrite: false,
-    side: DoubleSide,
-  });
-  const pingDomeGeo = new SphereGeometry(1, 20, 10, 0, TAU, 0, Math.PI / 2);
-  const pingDomeMat = new MeshBasicMaterial({
-    color: 0xffffff,
-    transparent: true,
-    blending: AdditiveBlending,
-    depthWrite: false,
-    side: DoubleSide,
-  });
+  // Radio pings are thin rings only, as in 2D: no fill over the Agents inside them.
+  const pingRingGeo = createPingRingGeometry();
+  const pingRingMat = createPingRingMaterial();
 
-  for (const geo of [scentGeo, wearGeo, surveyGeo, oreChunkGeo, pingRingGeo, pingDomeGeo]) {
+  for (const geo of [scentGeo, wearGeo, surveyGeo, oreChunkGeo, pingRingGeo]) {
     tracker.add(() => geo.dispose());
   }
-  for (const mat of [scentMat, wearMat, surveyMat, oreChunkMat, pingRingMat, pingDomeMat]) {
+  for (const mat of [scentMat, wearMat, surveyMat, oreChunkMat, pingRingMat]) {
     tracker.add(() => mat.dispose());
   }
 
@@ -1040,11 +1084,10 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const surveyPool = new DynamicInstancedPool(scene, surveyGeo, surveyMat, 256, false);
   const oreChunkPool = new DynamicInstancedPool(scene, oreChunkGeo, oreChunkMat, 128, true);
   const pingRingPool = new DynamicInstancedPool(scene, pingRingGeo, pingRingMat, 32, false);
-  const pingDomePool = new DynamicInstancedPool(scene, pingDomeGeo, pingDomeMat, 32, false);
   let lastSurveyCount = -1;
   let lastSurveyRef: Float32Array | null = null;
 
-  for (const pool of [scentPool, wearPool, surveyPool, oreChunkPool, pingRingPool, pingDomePool]) {
+  for (const pool of [scentPool, wearPool, surveyPool, oreChunkPool, pingRingPool]) {
     tracker.add(() => pool.dispose());
   }
 
@@ -1614,11 +1657,10 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
     if (currentStyle === 'diorama' && dio) applyDioramaWorld(dio, snap);
 
-    // 7. Radio ping Signals (expanding translucent rings & domes).
-    if (snap.radioPingCount > 0 || pingRingPool.mesh || pingDomePool.mesh) {
+    // 7. Radio ping Signals (expanding thin rings).
+    if (snap.radioPingCount > 0 || pingRingPool.mesh) {
       if (snap.radioPingCount > 0) {
         const { mesh: ringMesh } = pingRingPool.ensure(snap.radioPingCount);
-        const { mesh: domeMesh } = pingDomePool.ensure(snap.radioPingCount);
 
         for (let i = 0; i < snap.radioPingCount; i++) {
           const p = snap.radioPings[i];
@@ -1627,21 +1669,12 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
           scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
           ringMesh.setMatrixAt(i, scratchMat);
           scratchColor.set(p.color);
-          // The dome's rim glows while bloom runs; the translucent dome itself stays soft.
-          liftGlow(scratchColor).multiplyScalar(p.opacity);
-          ringMesh.setColorAt(i, scratchColor);
-
-          const domeHeight = Math.min(2.5, p.radius * 0.22);
-          scratchPos.set(p.wx, PING_DOME_Y, p.wz);
-          scratchScale.set(p.radius, domeHeight, p.radius);
-          scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
-          domeMesh.setMatrixAt(i, scratchMat);
-          scratchColor.set(p.color).multiplyScalar(p.opacity * 0.22);
-          domeMesh.setColorAt(i, scratchColor);
+          // While bloom runs, a lone fresh ring blooms and fades out of the glow as it ages.
+          if (glowOn) scratchColor.multiplyScalar(fadingGlowGain(scratchColor, RADIO_PING_PEAK_OPACITY));
+          ringMesh.setColorAt(i, scratchColor.multiplyScalar(p.opacity));
         }
       }
       if (pingRingPool.mesh) finalizeInstancedMesh(pingRingPool.mesh, snap.radioPingCount, true);
-      if (pingDomePool.mesh) finalizeInstancedMesh(pingDomePool.mesh, snap.radioPingCount, true);
     }
 
     // 8. Planted Beacon network links (Signals).

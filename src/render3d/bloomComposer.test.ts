@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BLOOM_THRESHOLD, GLOW_LUMINANCE, SelectiveBloom, glowGain } from './bloomComposer';
+import { BLOOM_THRESHOLD, GLOW_LUMINANCE, SelectiveBloom, fadingGlowGain, glowGain } from './bloomComposer';
 import type { BloomPipelineFactory } from './bloomComposer';
 
 /** Rec. 709 luminance, as the bloom high-pass filter weighs linear colour. */
@@ -29,6 +29,22 @@ describe('glowGain', () => {
 
   it('stays finite on black', () => {
     expect(Number.isFinite(glowGain({ r: 0, g: 0, b: 0 }))).toBe(true);
+  });
+});
+
+describe('fadingGlowGain', () => {
+  // Linear radio palette (#c792ff); a radio ping starts at opacity 0.55 and fades to 0 over its life.
+  const radio = { r: 0.571, g: 0.279, b: 1 };
+  const peak = 0.55;
+  const ringLum = (opacity: number) => lum(radio) * fadingGlowGain(radio, peak) * opacity;
+
+  it('makes a lone fresh ring bloom on its own, without needing another ring over it', () => {
+    expect(ringLum(peak)).toBeGreaterThan(BLOOM_THRESHOLD);
+  });
+
+  it('fades the ring out of bloom as it ages, well before it vanishes', () => {
+    expect(ringLum(peak * 0.5)).toBeLessThan(BLOOM_THRESHOLD);
+    expect(ringLum(peak * 0.7)).toBeLessThan(ringLum(peak * 0.9));
   });
 });
 

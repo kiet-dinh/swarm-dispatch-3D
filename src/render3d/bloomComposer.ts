@@ -28,6 +28,15 @@ export function glowGain(color: { r: number; g: number; b: number }, target = GL
   return Math.max(1, target / Math.max(lum, 1e-3));
 }
 
+/**
+ * Gain for a glow accent drawn at a fading opacity (a radio ping ring): at `peakOpacity` it reaches
+ * `GLOW_LUMINANCE` on its own, so a lone fresh ring blooms, and it drops below the threshold as it fades,
+ * rather than blooming only where rings overlap.
+ */
+export function fadingGlowGain(color: { r: number; g: number; b: number }, peakOpacity: number): number {
+  return glowGain(color, GLOW_LUMINANCE / peakOpacity);
+}
+
 /** The post-processing chain Selective Bloom draws through: one scene pass, then bloom, then output. */
 export interface BloomPipeline {
   render: () => void;
