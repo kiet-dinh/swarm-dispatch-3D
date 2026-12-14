@@ -1,10 +1,10 @@
 import { DIRS, TPS } from '../sim';
-import type { Agent, Role, Sim } from '../sim';
+import type { Agent, AgentState, Role, Sim } from '../sim';
 import type { Speed } from '../game/frame';
 
 export const MAX_DRAW_MS = 100;
 const TAU = Math.PI * 2;
-const DEFAULT_HAULER_RADIUS = 0.34;
+export const DEFAULT_HAULER_RADIUS = 0.34;
 const BLOCKED_THRESHOLD = 8;
 
 /** Palette tokens required to color 3D Agents, payloads, and ground status rings. */
@@ -51,6 +51,10 @@ export interface ProjectedAgent {
   plantedBeacon: boolean;
   fleetRing: boolean;
   blockedRing: boolean;
+  state: AgentState;
+  blocked: number;
+  hurt: number;
+  worker: boolean;
 }
 
 export interface AgentFrameSnapshot {
@@ -250,6 +254,10 @@ export class AgentMirror3D {
           plantedBeacon: false,
           fleetRing: false,
           blockedRing: false,
+          state: 'seek',
+          blocked: 0,
+          hurt: 0,
+          worker: false,
         };
         this.pool.push(slot);
       }
@@ -268,6 +276,10 @@ export class AgentMirror3D {
       slot.plantedBeacon = a.role === 'beacon' && a.state === 'planted';
       slot.fleetRing = !opponent && a.fleet > 0;
       slot.blockedRing = !opponent && a.blocked >= BLOCKED_THRESHOLD;
+      slot.state = a.state;
+      slot.blocked = a.blocked;
+      slot.hurt = a.hurt;
+      slot.worker = a.worker;
       count++;
     }
 

@@ -10,7 +10,7 @@ import {
 import type { Camera } from '../render/camera';
 import type { Map3DHandle, Map3DOptions } from '../render3d/map3d';
 
-type ViewMode = '2d' | '3d';
+type ViewMode = '2d' | '3d' | '3d+';
 type Map3DModule = { mountMap3D: (options: Map3DOptions) => Map3DHandle };
 
 interface Props {
@@ -75,6 +75,9 @@ export function MapCanvas({
   const [zoom, setZoom] = useState(1);
   const [isFit3d, setIsFit3d] = useState(true);
   const [mode, setMode] = useState<ViewMode>('2d');
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const is3D = mode !== '2d';
   const [loading3d, setLoading3d] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -117,10 +120,10 @@ export function MapCanvas({
       setMode('2d');
       return;
     }
-    if (mode === '3d' || loading3d) return;
+    if (mode === next || loading3d) return;
     setNotice(null);
     if (mod3dRef.current) {
-      setMode('3d');
+      setMode(next);
       return;
     }
     const token = ++loadTokenRef.current;
@@ -130,7 +133,7 @@ export function MapCanvas({
         if (loadTokenRef.current !== token) return;
         mod3dRef.current = mod;
         setLoading3d(false);
-        setMode('3d');
+        setMode(next);
       })
       .catch(() => {
         if (loadTokenRef.current !== token) return;
@@ -220,10 +223,10 @@ export function MapCanvas({
     };
   }, [mode, simRef, setCam]);
 
-  // ---- 3D WebGL lifecycle (active only in 3D mode, lazy-loaded)
+  // ---- 3D WebGL lifecycle (shared by Tactical 3D and Diorama 3D, lazy-loaded)
 
   useEffect(() => {
-    if (mode !== '3d') return;
+    if (!is3D) return;
     const mod = mod3dRef.current;
     const host = host3dRef.current;
     if (!mod || !host) return;
@@ -232,6 +235,7 @@ export function MapCanvas({
     try {
       handle = mod.mountMap3D({
         container: host,
+        initialStyle: modeRef.current === '3d+' ? 'diorama' : 'tactical',
         simRef,
         viewFleetRef: viewRef,
         selectedIdRef: selRef,
@@ -284,7 +288,12 @@ export function MapCanvas({
       handle.dispose();
       map3dRef.current = null;
     };
-  }, [mode, simRef, showNotice]);
+  }, [is3D, simRef, showNotice]);
+
+  useEffect(() => {
+    if (!is3D) return;
+    map3dRef.current?.setStyle(mode === '3d+' ? 'diorama' : 'tactical');
+  }, [is3D, mode]);
 
   // ---- pointer gestures (2D mode): drag to pan, pinch to zoom, click to select
 
@@ -369,7 +378,7 @@ export function MapCanvas({
   // ---- buttons
 
   const zoomBy = (factor: number) => {
-    if (mode === '3d') {
+    if (is3D) {
       map3dRef.current?.zoomBy(factor);
       return;
     }
@@ -379,7 +388,7 @@ export function MapCanvas({
 
   const handleFit = () => {
     setFollow(false);
-    if (mode === '3d') {
+    if (is3D) {
       map3dRef.current?.fit();
       return;
     }
@@ -396,7 +405,7 @@ export function MapCanvas({
   };
 
   const atMax = zoom >= maxZoom(sizeRef.current.w, grid()) - 0.01;
-  const fitDisabled = mode === '3d' ? isFit3d : zoom <= 1.01;
+  const fitDisabled = is3D ? isFit3d : zoom <= 1.01;
 
   return (
     <div className="canvas-wrap">
@@ -435,6 +444,14 @@ export function MapCanvas({
             onClick={() => switchMode('3d')}
           >
             {loading3d ? '3D…' : '3D'}
+          </button>
+          <button
+            type="button"
+            aria-pressed={mode === '3d+'}
+            disabled={loading3d}
+            onClick={() => switchMode('3d+')}
+          >
+            3D+
           </button>
         </div>
         <div className="camctl" role="group" aria-label="Map view">
