@@ -10,3 +10,4 @@ coverage/
 .agents/
 .commandcode/
 skills-lock.json
+.claude/skills/
