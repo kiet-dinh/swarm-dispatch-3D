@@ -1,4 +1,4 @@
-import { PING_TICKS, TPS, cfgOf, reach, rivalFleet } from '../sim';
+import { PING_TICKS, TPS, cfgOf, player, reach, rivalFleet } from '../sim';
 import type { Agent, Deposit, Fleet, Sim } from '../sim';
 import type { Speed } from '../game/frame';
 import { isSnappedSpeed } from './agentMirror';
@@ -148,19 +148,28 @@ function crystalShards(amt: number, amt0: number): number {
   return Math.max(1, Math.min(CRYSTAL_MAX_SHARDS, Math.ceil((amt / amt0) * CRYSTAL_MAX_SHARDS)));
 }
 
-/** Whether the world is growing this deposit back right now, by the same rule the Sim uses (read-only). */
+/**
+ * Whether the world is growing this deposit back right now, mirroring the Sim's `supplyOre` (read-only; the Sim
+ * does not export it). A fading deposit whose regrowth has faded to nothing no longer counts.
+ */
 function regrowing(s: Sim, d: Deposit): boolean {
   const o = s.level.ore;
-  if (o?.rule !== 'regrow' || d.amt >= d.amt0) return false;
-  const growth = s.fleets[0]?.cfg.growth;
+  if (o?.rule !== 'regrow' || d.dropped || d.amt >= d.amt0) return false;
+  const growth = player(s).cfg.growth;
   const rate = growth?.regrow ?? 0;
   const seep = growth?.seep ?? o.seep ?? 0;
-  return (rate > 0 && d.amt > 0) || seep > 0 || (d.per ?? 0) > 0;
+  const per = (d.per ?? 0) * (d.fades ? fadeShare(s) : 1);
+  return (rate > 0 && d.amt > 0) || seep > 0 || per > 0;
 }
 
-/** The share of its regrowth a fading deposit keeps now, by the same schedule the Sim uses (read-only). */
+/** A sine pulse between `min` and 1, frozen whenever `sec` is. */
+function pulse(min: number, sec: number, rate: number, phase: number): number {
+  return min + ((1 - min) / 2) * (1 + Math.sin(sec * rate + phase));
+}
+
+/** The share of its regrowth a fading deposit keeps now, mirroring the Sim's `fadeOf` (read-only, not exported). */
 function fadeShare(s: Sim): number {
-  const e = s.fleets[0]?.cfg.evolve;
+  const e = player(s).cfg.evolve;
   if (!e?.fade) return 1;
   const t = s.tick / TPS - e.fade;
   if (t <= 0) return 1;
@@ -169,7 +178,7 @@ function fadeShare(s: Sim): number {
 }
 
 /** Births' worth of Ore in store that fills the hopper, on missions where the colony grows. */
-export const HOPPER_FULL_BIRTHS = 6;
+const HOPPER_FULL_BIRTHS = 6;
 
 /**
  * How full a Base's Ore hopper looks: the store (in births) where the colony grows, else Ore delivered against the
@@ -250,7 +259,7 @@ export class WorldLayers3D {
 
   private alarmPulse(f: Fleet): number {
     if (!(f.alarm > 0)) return 0;
-    return 0.25 + 0.375 * (1 + Math.sin(this.ambientSec * 7.5 + f.id * 2.1));
+    return pulse(0.25, this.ambientSec, 7.5, f.id * 2.1);
   }
 
   private writeOreChunk(offset: number, wx: number, wz: number, scale: number, yaw: number): number {
@@ -379,8 +388,9 @@ export class WorldLayers3D {
       slot.opponent = true;
       slot.dashed = true;
       slot.color = palette.danger;
-      slot.fill = baseFill(s, rival);
-      slot.alarm = this.alarmPulse(rival);
+      // The rival's store, score and alarm are its own: its station stands empty and quiet.
+      slot.fill = 0;
+      slot.alarm = 0;
       baseCount++;
     }
 
@@ -473,7 +483,7 @@ export class WorldLayers3D {
           cSlot.shards = shards;
           cSlot.seed = d.id;
           cSlot.brightness = d.fades ? 0.45 + 0.55 * fadeShare(s) : 1;
-          cSlot.shimmer = regrowing(s, d) ? 0.35 + 0.325 * (1 + Math.sin(this.ambientSec * 2.4 + d.id * 1.7)) : 0;
+          cSlot.shimmer = regrowing(s, d) ? pulse(0.35, this.ambientSec, 2.4, d.id * 1.7) : 0;
           crystalCount++;
         }
 

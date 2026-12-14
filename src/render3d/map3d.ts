@@ -66,7 +66,7 @@ import {
   createRubbleMoundGeometry,
   createSurfaceMaps,
 } from './proceduralMaterials';
-import type { SurfaceMaps } from './proceduralMaterials';
+import type { SurfaceKind, SurfaceMaps } from './proceduralMaterials';
 import {
   CRYSTAL_MAX_SHARDS,
   SCENT_COLOR_DANGER,
@@ -500,15 +500,28 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
   // Tactical 3D keeps its crisp neutral rig; Diorama 3D switches to a 3-point night survey (moonlit key,
   // night-slate hemisphere fill, warm counter-rim). Both stay untone-mapped so live 2D CSS palette hues hold.
+  const LIGHTING: Record<Map3DStyle, {
+    sky: string;
+    /** Hemisphere ground colour; null follows the live palette background. */
+    ground: string | null;
+    fill: number;
+    key: string;
+    keyIntensity: number;
+    shadowRadius: number;
+    rim: boolean;
+  }> = {
+    tactical: { sky: '#9ab8c9', ground: null, fill: 0.9, key: '#e6f0f5', keyIntensity: 1.45, shadowRadius: 1, rim: false },
+    diorama: { sky: '#7088ab', ground: '#151c27', fill: 0.8, key: '#c9d9f4', keyIntensity: 1.6, shadowRadius: 3, rim: true },
+  };
   const applyLighting = () => {
-    const diorama = currentStyle === 'diorama';
-    hemiLight.color.set(diorama ? '#7088ab' : '#9ab8c9');
-    hemiLight.groundColor.set(diorama ? '#151c27' : palette.bg);
-    hemiLight.intensity = diorama ? 0.8 : 0.9;
-    keyLight.color.set(diorama ? '#c9d9f4' : '#e6f0f5');
-    keyLight.intensity = diorama ? 1.6 : 1.45;
-    keyLight.shadow.radius = diorama ? 3 : 1;
-    rimLight.visible = diorama;
+    const rig = LIGHTING[currentStyle];
+    hemiLight.color.set(rig.sky);
+    hemiLight.groundColor.set(rig.ground ?? palette.bg);
+    hemiLight.intensity = rig.fill;
+    keyLight.color.set(rig.key);
+    keyLight.intensity = rig.keyIntensity;
+    keyLight.shadow.radius = rig.shadowRadius;
+    rimLight.visible = rig.rim;
   };
 
   // Each preset's own terrain. Fog tiles and every Signal layer are shared.
@@ -590,12 +603,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   // so Tactical 3D never pays for them; every texture, geometry, material and pool is tracked for disposal.
   interface DioramaAssets {
     ground: Mesh;
+    groundMat: MeshStandardMaterial;
     groundMaps: Texture[];
     rockMat: MeshStandardMaterial;
     rubbleMat: MeshStandardMaterial;
     crystalMat: MeshStandardMaterial;
-    frameMat: MeshStandardMaterial;
-    strobeMat: MeshBasicMaterial;
     rockGeo: BufferGeometry;
     rubbleGeo: BufferGeometry;
     crystals: DynamicInstancedPool;
@@ -608,7 +620,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   let dioRubbleMesh: InstancedMesh | null = null;
   let dioPoolCapacity = 0;
 
-  const surfaceMaps = (kind: Parameters<typeof createSurfaceMaps>[0]): SurfaceMaps | null => {
+  const surfaceMaps = (kind: SurfaceKind): SurfaceMaps | null => {
     try {
       const maps = createSurfaceMaps(kind);
       tracker.add(() => maps.roughnessMap.dispose());
@@ -720,7 +732,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     for (const pool of [crystals, frames, fills, strobes]) tracker.add(() => pool.dispose());
 
     dio = {
-      ground, groundMaps, rockMat, rubbleMat, crystalMat, frameMat, strobeMat, rockGeo, rubbleGeo,
+      ground, groundMat: dioGroundMat, groundMaps, rockMat, rubbleMat, crystalMat, rockGeo, rubbleGeo,
       crystals, frames, fills, strobes,
     };
     return dio;
@@ -1423,7 +1435,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     fogMesh.count = snap.fogCount;
     fogMesh.instanceMatrix.needsUpdate = true;
 
-    if (dio) applyDioramaTerrain(dio, snap, gridSize);
+    // Hidden in Tactical 3D: switching to 3D+ resets the terrain cache, which rebuilds it then.
+    if (dio && currentStyle === 'diorama') applyDioramaTerrain(dio, snap, gridSize);
   };
 
   /** Basalt columns and Rubble mounds, varied per cell; unseen cells are already absent from the snapshot. */
@@ -1718,7 +1731,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     fleetBColor.set(p.fleetB);
     dangerColor.set(p.danger);
     if (dio) {
-      (dio.ground.material as MeshStandardMaterial).color.set(p.ground);
+      dio.groundMat.color.set(p.ground);
       dio.rockMat.color.set(p.rock);
       dio.rubbleMat.color.set(p.rubble);
       dio.crystalMat.color.set(p.ore);
@@ -2254,8 +2267,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       }
       refreshAgentStyle();
       refreshWorldStyle();
-      // Rebuild terrain instances for the new preset on the next frame.
-      terrainCache.reset();
+      // Diorama terrain is only kept current while shown: rebuild it on the next frame.
+      if (style === 'diorama') terrainCache.reset();
       cameraDirty = true;
     },
     zoomBy(factor: number) {

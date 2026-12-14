@@ -112,7 +112,8 @@ const SURFACE_TUNING: Record<SurfaceKind, { roughBase: number; roughAmp: number;
 };
 
 /** Generate tileable roughness and tangent-space normal maps for one surface kind. */
-export function createSurfaceMaps(kind: SurfaceKind, size = TEXTURE_SIZE): SurfaceMaps {
+export function createSurfaceMaps(kind: SurfaceKind): SurfaceMaps {
+  const size = TEXTURE_SIZE;
   const h = surfaceHeight(kind, size);
   const { roughBase, roughAmp, bump } = SURFACE_TUNING[kind];
   const rough = new Uint8ClampedArray(size * size * 4);
@@ -161,7 +162,7 @@ function bakeHeightAo(geometry: BufferGeometry, top: number, floor: number, reac
   return geometry;
 }
 
-function flat(geometry: BufferGeometry): BufferGeometry {
+function nonIndexed(geometry: BufferGeometry): BufferGeometry {
   const out = geometry.index ? geometry.toNonIndexed() : geometry;
   if (out !== geometry) geometry.dispose();
   return out;
@@ -203,7 +204,7 @@ export function createBasaltColumnGeometry(): BufferGeometry {
   ];
   const parts: BufferGeometry[] = [];
   columns.forEach(([x, z, r, h], k) => {
-    const column = flat(new CylinderGeometry(r * 0.94, r * 1.04, h, 6, 1));
+    const column = nonIndexed(new CylinderGeometry(r * 0.94, r * 1.04, h, 6, 1));
     column.rotateY(k * 0.5);
     column.translate(0, h / 2, 0);
     chiselTop(column, h, 0.14 * (k % 2 ? 1 : -1), 0.1 * (k % 3 ? -1 : 1));
@@ -225,7 +226,7 @@ export function createRubbleMoundGeometry(): BufferGeometry {
   ];
   const parts: BufferGeometry[] = [];
   boulders.forEach(([x, y, z, r, squash], k) => {
-    const boulder = flat(new DodecahedronGeometry(r, 0));
+    const boulder = nonIndexed(new DodecahedronGeometry(r, 0));
     boulder.rotateX(k * 0.9);
     boulder.rotateY(k * 1.3);
     boulder.scale(1, squash * 0.8, 1);
@@ -246,22 +247,27 @@ export function createRubbleMoundGeometry(): BufferGeometry {
 
 /** One Ore crystal shard: a five-sided spike, base at y = 0, tip at y = 1, darker at its root. */
 export function createCrystalShardGeometry(): BufferGeometry {
-  const spike = flat(new ConeGeometry(0.12, 0.72, 5, 1));
+  const spike = nonIndexed(new ConeGeometry(0.12, 0.72, 5, 1));
   spike.translate(0, 0.64, 0);
-  const root = flat(new ConeGeometry(0.12, 0.28, 5, 1));
+  const root = nonIndexed(new ConeGeometry(0.12, 0.28, 5, 1));
   root.rotateX(Math.PI);
   root.translate(0, 0.14, 0);
   return merge([bakeHeightAo(spike, 1, 0.35, 0.6), bakeHeightAo(root, 1, 0.35, 0.6)]);
 }
 
 /** Tallest point of a Base station, in cells. Kept low so it never hides Agents at Base. */
-export const BASE_STATION_HEIGHT = 1.15;
-/** Base station corner offset from the base cell's centre: the north corners of the 3 x 3 footprint. */
-export const BASE_CORNER = 1.12;
+const BASE_STATION_HEIGHT = 1.15;
+/**
+ * Base station prop offset from the base cell's centre: the outermost north corners of the 3 x 3 pad, beyond
+ * the body of a mech standing on a corner pad cell (Agents unload anywhere on the pad and the ring around it).
+ */
+export const BASE_CORNER = 1.41;
+/** Half the width of a corner prop: everything at a corner stays within BASE_CORNER +- this. */
+const PROP_HALF = 0.075;
 /** Hopper fill column: inner size and greatest height (a unit-height box scaled by fill). */
-export const HOPPER_INNER = 0.34;
+const HOPPER_INNER = 0.1;
 export const HOPPER_FILL_HEIGHT = 0.5;
-export const HOPPER_FLOOR_Y = 0.08;
+export const HOPPER_FLOOR_Y = 0.06;
 /** Alarm strobe position on top of the comms tower. */
 export const STROBE_Y = BASE_STATION_HEIGHT - 0.06;
 
@@ -275,67 +281,70 @@ export interface BaseStationGeometries {
 }
 
 function shadedBox(size: [number, number, number], at: [number, number, number], shade: number, floor = 0.55): BufferGeometry {
-  const geometry = flat(new BoxGeometry(...size));
+  const geometry = nonIndexed(new BoxGeometry(...size));
   geometry.translate(at[0], at[1] + size[1] / 2, at[2]);
   return bakeHeightAo(geometry, BASE_STATION_HEIGHT, floor, 0.35, shade);
 }
 
 /**
- * A low-profile Base station tucked into the north corners of the 3 x 3 base footprint: a landing-pad frame
- * around the edge (the centre stays open ground, so Agents and Signals at Base stay visible), a comms tower and
- * an open Ore hopper. Nothing rises above `BASE_STATION_HEIGHT` or leaves the footprint.
+ * A low-profile Base station: a flat landing-pad frame around the edge of the 3 x 3 footprint (the pad stays
+ * open ground, so Agents and Signals at Base stay visible), and two slender props in its outermost north corners,
+ * clear of any mech on a pad cell: a comms tower and an open Ore hopper. Nothing rises above BASE_STATION_HEIGHT
+ * or leaves the footprint.
  */
 export function createBaseStationGeometries(): BaseStationGeometries {
   const parts: BufferGeometry[] = [];
-  const edge = 1.38;
-  const band = 0.14;
+  const edge = 1.48;
+  const band = 0.12;
   const padH = 0.025;
-  // Landing-pad frame: four edge strips.
+  // Landing-pad frame: four flat edge strips.
   parts.push(shadedBox([edge * 2, padH, band], [0, 0, -edge + band / 2], 0.55, 1));
   parts.push(shadedBox([edge * 2, padH, band], [0, 0, edge - band / 2], 0.55, 1));
   parts.push(shadedBox([band, padH, edge * 2 - band * 2], [-edge + band / 2, 0, 0], 0.55, 1));
   parts.push(shadedBox([band, padH, edge * 2 - band * 2], [edge - band / 2, 0, 0], 0.55, 1));
-  // Corner plinths (south corners only: low).
-  for (const x of [-1, 1]) parts.push(shadedBox([0.26, 0.06, 0.26], [x * BASE_CORNER, 0, BASE_CORNER], 0.7));
+  // Marker studs in the south corners.
+  for (const x of [-1, 1]) parts.push(shadedBox([0.1, 0.05, 0.1], [x * BASE_CORNER, 0, BASE_CORNER], 0.7));
 
   // Comms tower in the north-east corner.
   const tx = BASE_CORNER;
   const tz = -BASE_CORNER;
-  parts.push(shadedBox([0.36, 0.08, 0.36], [tx, 0, tz], 0.6));
-  parts.push(shadedBox([0.09, 0.86, 0.09], [tx, 0.08, tz], 0.85));
-  for (const y of [0.32, 0.6]) parts.push(shadedBox([0.22, 0.03, 0.22], [tx, y, tz], 0.5));
-  const dish = flat(new ConeGeometry(0.17, 0.1, 8, 1, true));
+  const w = PROP_HALF * 2;
+  parts.push(shadedBox([w, 0.06, w], [tx, 0, tz], 0.6));
+  parts.push(shadedBox([0.05, 0.9, 0.05], [tx, 0.06, tz], 0.85));
+  for (const y of [0.34, 0.62]) parts.push(shadedBox([w, 0.025, w], [tx, y, tz], 0.5));
+  const dish = nonIndexed(new ConeGeometry(PROP_HALF, 0.06, 8, 1, true));
   dish.rotateZ(Math.PI * 0.7);
-  dish.translate(tx - 0.08, 0.86, tz);
+  dish.translate(tx, 0.9, tz);
   parts.push(bakeHeightAo(dish, BASE_STATION_HEIGHT, 1, 1));
-  const mast = flat(new CylinderGeometry(0.018, 0.022, 0.16, 5, 1));
-  mast.translate(tx, 0.94 + 0.08, tz);
+  const mast = nonIndexed(new CylinderGeometry(0.014, 0.018, 0.12, 5, 1));
+  mast.translate(tx, 1.02, tz);
   parts.push(bakeHeightAo(mast, BASE_STATION_HEIGHT, 1, 1, 0.4));
 
-  // Open Ore hopper in the north-west corner: four walls around the fill column.
+  // Open Ore hopper in the north-west corner: four thin walls around the fill column.
   const hx = -BASE_CORNER;
   const hz = -BASE_CORNER;
-  const outer = HOPPER_INNER + 0.1;
+  const wall = (w - HOPPER_INNER) / 2;
   const wallH = HOPPER_FLOOR_Y + HOPPER_FILL_HEIGHT;
-  parts.push(shadedBox([outer, HOPPER_FLOOR_Y, outer], [hx, 0, hz], 0.5));
-  parts.push(shadedBox([outer, wallH, 0.05], [hx, 0, hz - outer / 2 + 0.025], 0.9));
-  parts.push(shadedBox([outer, wallH * 0.55, 0.05], [hx, 0, hz + outer / 2 - 0.025], 0.9));
-  parts.push(shadedBox([0.05, wallH, outer - 0.1], [hx - outer / 2 + 0.025, 0, hz], 0.9));
-  parts.push(shadedBox([0.05, wallH, outer - 0.1], [hx + outer / 2 - 0.025, 0, hz], 0.9));
+  parts.push(shadedBox([w, HOPPER_FLOOR_Y, w], [hx, 0, hz], 0.5));
+  parts.push(shadedBox([w, wallH, wall], [hx, 0, hz - PROP_HALF + wall / 2], 0.9));
+  parts.push(shadedBox([w, wallH * 0.55, wall], [hx, 0, hz + PROP_HALF - wall / 2], 0.9));
+  parts.push(shadedBox([wall, wallH, HOPPER_INNER], [hx - PROP_HALF + wall / 2, 0, hz], 0.9));
+  parts.push(shadedBox([wall, wallH, HOPPER_INNER], [hx + PROP_HALF - wall / 2, 0, hz], 0.9));
 
-  const fill = flat(new BoxGeometry(HOPPER_INNER, 1, HOPPER_INNER));
+  const fill = nonIndexed(new BoxGeometry(HOPPER_INNER, 1, HOPPER_INNER));
   fill.translate(0, 0.5, 0);
   bakeHeightAo(fill, 1, 0.6, 0.6);
 
-  const strobe = flat(new OctahedronGeometry(0.075, 0));
+  const strobe = nonIndexed(new OctahedronGeometry(0.07, 0));
   bakeHeightAo(strobe, 1, 1, 1);
 
   return { frame: merge(parts), fill, strobe };
 }
 
 /** A soft round contact shadow: black, opaque-ish in the middle and fading to nothing (RGBA vertex colours). */
-export function createContactShadowGeometry(radius = 0.46): BufferGeometry {
-  const disc = flat(new CircleGeometry(radius, 20));
+export function createContactShadowGeometry(): BufferGeometry {
+  const radius = 0.46;
+  const disc = nonIndexed(new CircleGeometry(radius, 20));
   disc.rotateX(-Math.PI / 2);
   const pos = disc.getAttribute('position');
   const colors = new Float32Array(pos.count * 4);
@@ -351,7 +360,10 @@ export function createContactShadowGeometry(radius = 0.46): BufferGeometry {
  * A Scout headlamp pool on the ground: a narrow fan reaching forward along +X from the Agent, bright at the lamp
  * and fading to black at its far edge (drawn additively, so black adds nothing).
  */
-export function createHeadlampConeGeometry(length = 2.4, halfAngle = 0.32, segments = 10): BufferGeometry {
+export function createHeadlampConeGeometry(): BufferGeometry {
+  const length = 2.4;
+  const halfAngle = 0.32;
+  const segments = 10;
   const positions: number[] = [];
   const colors: number[] = [];
   const start = 0.28;

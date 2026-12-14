@@ -745,4 +745,19 @@ describe('WorldLayers3D — Diorama 3D crystalline Ore & Base stations', () => {
       expect(Math.abs(snap.oreChunkData[k * 4 + 1] - pile.z)).toBeLessThan(0.5);
     }
   });
+
+  it("never shows the rival Fleet's private store, score or alarm on its Base station: an empty, quiet hopper", () => {
+    const { level, idx } = levelById('contested-ground');
+    const sim = createSim(level, withDefaults(level), levelSeed(idx));
+    const rival = sim.fleets.find((f) => f.opponent)!;
+    sim.shown[sim.grid.idx(rival.base.x, rival.base.y)] = 1;
+    rival.store = 500;
+    rival.delivered = sim.quota;
+    rival.alarm = 3;
+    const snap = new WorldLayers3D().update(sim, PALETTE, opts);
+    const rivalBase = snap.bases.slice(0, snap.baseCount).find((b) => b.opponent)!;
+    expect(rivalBase).toBeDefined();
+    expect(rivalBase.fill).toBe(0);
+    expect(rivalBase.alarm).toBe(0);
+  });
 });
