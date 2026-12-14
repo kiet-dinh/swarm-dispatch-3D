@@ -106,7 +106,7 @@ for architectural decisions.
 ## Next Wave: Diorama 3D (`3D+`) Mode — Spec #12
 See [GLOSSARY.md](../GLOSSARY.md) (**Tactical 3D**, **Diorama 3D**, **Cosmetic Physics**, **Selective Bloom**) and [docs/adr/0003-diorama-3d-mode-mechs-and-bloom.md](./adr/0003-diorama-3d-mode-mechs-and-bloom.md).
 - [ ] **#13** (Phase B, frontier) — `2D | 3D | 3D+` mode switcher, live preset swap & stylized miniature mech Agents
-- [ ] **#14** (Phase A1, blocked by #13) — Diorama 3D procedural PBR terrain, 3-point night-survey lighting, 3D Base stations & crystalline Ore
+- [ ] **#14** (Phase A1) — Diorama 3D procedural PBR terrain, 3-point night-survey lighting, 3D Base stations & crystalline Ore
 - [ ] **#15** (Phase A2, blocked by #14) — Optional single-pass Selective Bloom (`Bloom` toggle & GPU fallback)
 - [ ] **#16** (Phase C, blocked by #13) — Cosmetic Physics: spring-damper mech motion, gravity cave-in Rubble rockfalls, sparks & storm wind
 - [ ] **#17** (Phase D, blocked by #13) — Ride-along Chase Cam, damped transitions, 3D hover reticle, parabolic Beacon arcs & animated scent ribbons
