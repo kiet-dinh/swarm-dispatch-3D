@@ -45,6 +45,21 @@ export interface TerrainSnapshot {
   /** Packed [x, z, scaleY, ...] triples for seen Rubble blocks. */
   rubbleData: Float32Array;
   rubbleCount: number;
+  /** Diorama 3D: packed [heightScale, quarterTurns, luminance, ...] per rock, parallel to `rockCoords`. */
+  rockVariants: Float32Array;
+  /** Diorama 3D: packed [quarterTurns, luminance, ...] per Rubble mound, parallel to `rubbleData`. */
+  rubbleVariants: Float32Array;
+}
+
+/**
+ * A stable 0..1 hash of one grid cell and a salt. Diorama 3D varies each cell by its own position only, so the
+ * same cell looks the same whatever else is seen, on every run and every rebuild.
+ */
+export function cellHash(x: number, y: number, salt: number): number {
+  let h = Math.imul(x + 1, 0x27d4eb2d) ^ Math.imul(y + 1, 0x165667b1) ^ Math.imul(salt + 1, 0x9e3779b1);
+  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
 /** Minimum vertical scale factor for partial Rubble so shallow piles stay visible. */
@@ -72,6 +87,8 @@ export class TerrainCache3D {
   private fogCoords = new Float32Array(0);
   private rockCoords = new Float32Array(0);
   private rubbleData = new Float32Array(0);
+  private rockVariants = new Float32Array(0);
+  private rubbleVariants = new Float32Array(0);
   private fogCount = 0;
   private rockCount = 0;
   private rubbleCount = 0;
@@ -101,6 +118,8 @@ export class TerrainCache3D {
         rockCount: this.rockCount,
         rubbleData: this.rubbleData,
         rubbleCount: this.rubbleCount,
+        rockVariants: this.rockVariants,
+        rubbleVariants: this.rubbleVariants,
       };
     }
 
@@ -114,6 +133,8 @@ export class TerrainCache3D {
       this.fogCoords = new Float32Array(size * 2);
       this.rockCoords = new Float32Array(size * 2);
       this.rubbleData = new Float32Array(size * 3);
+      this.rockVariants = new Float32Array(size * 3);
+      this.rubbleVariants = new Float32Array(size * 2);
     }
 
     const halfW = w / 2;
@@ -135,6 +156,10 @@ export class TerrainCache3D {
         }
         const cellRock = s.rock[i];
         if (cellRock === 1) {
+          const v = (ri / 2) * 3;
+          this.rockVariants[v] = 0.8 + 0.5 * cellHash(x, y, 1);
+          this.rockVariants[v + 1] = Math.floor(cellHash(x, y, 2) * 4);
+          this.rockVariants[v + 2] = 0.86 + 0.2 * cellHash(x, y, 3);
           this.rockCoords[ri++] = wx;
           this.rockCoords[ri++] = wz;
         } else if (cellRock === 2) {
@@ -142,6 +167,9 @@ export class TerrainCache3D {
           const scaleY = left >= DIG.cellCap
             ? 1
             : Math.max(MIN_RUBBLE_SCALE_Y, Math.min(1, left / DIG.cellCap));
+          const v = (bi / 3) * 2;
+          this.rubbleVariants[v] = Math.floor(cellHash(x, y, 4) * 4);
+          this.rubbleVariants[v + 1] = 0.86 + 0.2 * cellHash(x, y, 5);
           this.rubbleData[bi++] = wx;
           this.rubbleData[bi++] = wz;
           this.rubbleData[bi++] = scaleY;
@@ -161,6 +189,8 @@ export class TerrainCache3D {
       rockCount: this.rockCount,
       rubbleData: this.rubbleData,
       rubbleCount: this.rubbleCount,
+      rockVariants: this.rockVariants,
+      rubbleVariants: this.rubbleVariants,
     };
   }
 }

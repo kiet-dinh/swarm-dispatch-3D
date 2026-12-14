@@ -41,7 +41,7 @@ import {
   Vector3,
   WebGLRenderer,
 } from 'three';
-import type { Intersection } from 'three';
+import type { Intersection, Texture } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { Role, Sim } from '../sim';
 import type { Speed } from '../game/frame';
@@ -54,6 +54,21 @@ import { AgentAnimation3D } from './agentAnimation';
 import type { AgentAnimationFrame } from './agentAnimation';
 import { createMechGeometries, createMechMaterial } from './roleGeometries';
 import {
+  BASE_CORNER,
+  HOPPER_FILL_HEIGHT,
+  HOPPER_FLOOR_Y,
+  STROBE_Y,
+  createBasaltColumnGeometry,
+  createBaseStationGeometries,
+  createContactShadowGeometry,
+  createCrystalShardGeometry,
+  createHeadlampConeGeometry,
+  createRubbleMoundGeometry,
+  createSurfaceMaps,
+} from './proceduralMaterials';
+import type { SurfaceMaps } from './proceduralMaterials';
+import {
+  CRYSTAL_MAX_SHARDS,
   SCENT_COLOR_DANGER,
   SCENT_COLOR_FLEET_B,
   WorldLayers3D,
@@ -76,6 +91,7 @@ import {
   MIN_POLAR_ANGLE,
   TerrainCache3D,
   camera2dTo3d,
+  cellHash,
   camera3dTo2d,
   distanceBounds3d,
   fitCamera3d,
@@ -268,15 +284,15 @@ class DynamicLinePool {
 class DynamicInstancedPool {
   mesh: InstancedMesh | null = null;
   private capacity = 0;
-  private readonly scene: Scene;
-  private readonly geo: PlaneGeometry | DodecahedronGeometry | RingGeometry | SphereGeometry;
+  private readonly scene: Scene | Group;
+  private readonly geo: BufferGeometry;
   private readonly mat: MeshBasicMaterial | MeshStandardMaterial;
   private readonly minCap: number;
   private readonly castShadow: boolean;
 
   constructor(
-    scene: Scene,
-    geo: PlaneGeometry | DodecahedronGeometry | RingGeometry | SphereGeometry,
+    scene: Scene | Group,
+    geo: BufferGeometry,
     mat: MeshBasicMaterial | MeshStandardMaterial,
     minCap: number,
     castShadow: boolean,
@@ -366,6 +382,12 @@ interface AgentPools {
 interface DioramaRolePool {
   chassis: InstancedMesh;
   rig: InstancedMesh;
+}
+
+/** Diorama 3D grounding under every mech, and Scout headlamp pools. */
+interface DioramaAgentExtras {
+  contactShadow: InstancedMesh;
+  headlamp: InstancedMesh;
 }
 
 type DioramaPools = Record<Role, DioramaRolePool>;
@@ -469,13 +491,38 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   scene.add(keyLight.target);
   tracker.add(() => keyLight.dispose());
 
+  // Diorama 3D counter-rim: warm amber-slate from behind, no shadows. Off in Tactical 3D.
+  const rimLight = new DirectionalLight('#c99b72', 0.6);
+  rimLight.visible = false;
+  scene.add(rimLight);
+  scene.add(rimLight.target);
+  tracker.add(() => rimLight.dispose());
+
+  // Tactical 3D keeps its crisp neutral rig; Diorama 3D switches to a 3-point night survey (moonlit key,
+  // night-slate hemisphere fill, warm counter-rim). Both stay untone-mapped so live 2D CSS palette hues hold.
+  const applyLighting = () => {
+    const diorama = currentStyle === 'diorama';
+    hemiLight.color.set(diorama ? '#7088ab' : '#9ab8c9');
+    hemiLight.groundColor.set(diorama ? '#151c27' : palette.bg);
+    hemiLight.intensity = diorama ? 0.8 : 0.9;
+    keyLight.color.set(diorama ? '#c9d9f4' : '#e6f0f5');
+    keyLight.intensity = diorama ? 1.6 : 1.45;
+    keyLight.shadow.radius = diorama ? 3 : 1;
+    rimLight.visible = diorama;
+  };
+
+  // Each preset's own terrain. Fog tiles and every Signal layer are shared.
+  const tacticalWorld = new Group();
+  const dioramaWorld = new Group();
+  scene.add(tacticalWorld, dioramaWorld);
+
   // Ground plane (resized per map grid).
   const groundGeo = new PlaneGeometry(1, 1);
   groundGeo.rotateX(-Math.PI / 2);
   const groundMat = new MeshStandardMaterial({ color: palette.ground, roughness: 0.92, metalness: 0.05 });
   const groundMesh = new Mesh(groundGeo, groundMat);
   groundMesh.receiveShadow = true;
-  scene.add(groundMesh);
+  tacticalWorld.add(groundMesh);
   tracker.add(() => groundGeo.dispose());
   tracker.add(() => groundMat.dispose());
 
@@ -502,7 +549,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const disposePools = () => {
     for (const mesh of [rockMesh, rubbleMesh, fogMesh]) {
       if (!mesh) continue;
-      scene.remove(mesh);
+      mesh.removeFromParent();
       mesh.dispose();
     }
     rockMesh = null;
@@ -522,14 +569,14 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     rockMesh.receiveShadow = true;
     rockMesh.frustumCulled = false;
     rockMesh.count = 0;
-    scene.add(rockMesh);
+    tacticalWorld.add(rockMesh);
 
     rubbleMesh = new InstancedMesh(rubbleGeo, rubbleMat, capacity);
     rubbleMesh.castShadow = true;
     rubbleMesh.receiveShadow = true;
     rubbleMesh.frustumCulled = false;
     rubbleMesh.count = 0;
-    scene.add(rubbleMesh);
+    tacticalWorld.add(rubbleMesh);
 
     fogMesh = new InstancedMesh(fogGeo, fogMat, capacity);
     fogMesh.castShadow = false;
@@ -537,6 +584,179 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     fogMesh.frustumCulled = false;
     fogMesh.count = 0;
     scene.add(fogMesh);
+  };
+
+  // Diorama 3D assets: procedural PBR maps, vertex-AO terrain, crystals and Base stations. Built on first use,
+  // so Tactical 3D never pays for them; every texture, geometry, material and pool is tracked for disposal.
+  interface DioramaAssets {
+    ground: Mesh;
+    groundMaps: Texture[];
+    rockMat: MeshStandardMaterial;
+    rubbleMat: MeshStandardMaterial;
+    crystalMat: MeshStandardMaterial;
+    frameMat: MeshStandardMaterial;
+    strobeMat: MeshBasicMaterial;
+    rockGeo: BufferGeometry;
+    rubbleGeo: BufferGeometry;
+    crystals: DynamicInstancedPool;
+    frames: DynamicInstancedPool;
+    fills: DynamicInstancedPool;
+    strobes: DynamicInstancedPool;
+  }
+  let dio: DioramaAssets | null = null;
+  let dioRockMesh: InstancedMesh | null = null;
+  let dioRubbleMesh: InstancedMesh | null = null;
+  let dioPoolCapacity = 0;
+
+  const surfaceMaps = (kind: Parameters<typeof createSurfaceMaps>[0]): SurfaceMaps | null => {
+    try {
+      const maps = createSurfaceMaps(kind);
+      tracker.add(() => maps.roughnessMap.dispose());
+      tracker.add(() => maps.normalMap.dispose());
+      return maps;
+    } catch {
+      return null; // No 2D canvas: shade without maps rather than fail the view.
+    }
+  };
+
+  /** Patch a material so its emissive glow follows vertex AO and per-instance colour (dimming, shimmer). */
+  const emissiveFollowsColor = (mat: MeshStandardMaterial, key: string) => {
+    mat.onBeforeCompile = (shader) => {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <emissivemap_fragment>',
+        '#include <emissivemap_fragment>\n#ifdef USE_COLOR\ntotalEmissiveRadiance *= vColor.rgb;\n#endif',
+      );
+    };
+    mat.customProgramCacheKey = () => key;
+  };
+
+  const ensureDiorama = (): DioramaAssets => {
+    if (dio) return dio;
+    const regolith = surfaceMaps('regolith');
+    const strata = surfaceMaps('strata');
+    const armor = surfaceMaps('armor');
+
+    const groundMaps: Texture[] = [];
+    const groundRoughness = regolith?.roughnessMap.clone() ?? null;
+    const groundNormal = regolith?.normalMap.clone() ?? null;
+    for (const t of [groundRoughness, groundNormal]) {
+      if (!t) continue;
+      groundMaps.push(t);
+      tracker.add(() => t.dispose());
+    }
+    const dioGroundMat = new MeshStandardMaterial({
+      color: palette.ground,
+      roughness: 1,
+      metalness: 0.03,
+      roughnessMap: groundRoughness,
+      normalMap: groundNormal,
+    });
+    dioGroundMat.normalScale.set(0.6, 0.6);
+    const ground = new Mesh(groundGeo, dioGroundMat);
+    ground.receiveShadow = true;
+    ground.scale.copy(groundMesh.scale);
+    dioramaWorld.add(ground);
+    tracker.add(() => dioGroundMat.dispose());
+
+    const rockMat = new MeshStandardMaterial({
+      color: palette.rock,
+      vertexColors: true,
+      roughness: 1,
+      metalness: 0.05,
+      flatShading: true,
+      roughnessMap: strata?.roughnessMap ?? null,
+      normalMap: strata?.normalMap ?? null,
+    });
+    const rubbleMat = new MeshStandardMaterial({
+      color: palette.rubble,
+      vertexColors: true,
+      roughness: 1,
+      metalness: 0.03,
+      flatShading: true,
+      roughnessMap: regolith?.roughnessMap ?? null,
+      normalMap: regolith?.normalMap ?? null,
+    });
+    const crystalMat = new MeshStandardMaterial({
+      color: palette.ore,
+      vertexColors: true,
+      roughness: 0.22,
+      metalness: 0.12,
+      flatShading: true,
+      emissive: palette.ore,
+      emissiveIntensity: 0.55,
+    });
+    emissiveFollowsColor(crystalMat, 'diorama-crystal-v1');
+    const frameMat = new MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 1,
+      metalness: 0.4,
+      roughnessMap: armor?.roughnessMap ?? null,
+      normalMap: armor?.normalMap ?? null,
+    });
+    const strobeMat = new MeshBasicMaterial({ color: 0xffffff });
+    for (const mat of [rockMat, rubbleMat, crystalMat, frameMat, strobeMat]) tracker.add(() => mat.dispose());
+
+    // Brushed armour plates on the mechs too.
+    if (armor) {
+      mechMat.roughnessMap = armor.roughnessMap;
+      mechMat.normalMap = armor.normalMap;
+      mechMat.normalScale.set(0.45, 0.45);
+      mechMat.needsUpdate = true;
+    }
+
+    const rockGeo = createBasaltColumnGeometry();
+    const rubbleGeo = createRubbleMoundGeometry();
+    const shardGeo = createCrystalShardGeometry();
+    const station = createBaseStationGeometries();
+    for (const geo of [rockGeo, rubbleGeo, shardGeo, station.frame, station.fill, station.strobe]) {
+      tracker.add(() => geo.dispose());
+    }
+
+    const crystals = new DynamicInstancedPool(dioramaWorld, shardGeo, crystalMat, 64, true);
+    const frames = new DynamicInstancedPool(dioramaWorld, station.frame, frameMat, 4, true);
+    const fills = new DynamicInstancedPool(dioramaWorld, station.fill, crystalMat, 4, false);
+    const strobes = new DynamicInstancedPool(dioramaWorld, station.strobe, strobeMat, 4, false);
+    for (const pool of [crystals, frames, fills, strobes]) tracker.add(() => pool.dispose());
+
+    dio = {
+      ground, groundMaps, rockMat, rubbleMat, crystalMat, frameMat, strobeMat, rockGeo, rubbleGeo,
+      crystals, frames, fills, strobes,
+    };
+    return dio;
+  };
+
+  const disposeDioramaTerrainPools = () => {
+    for (const mesh of [dioRockMesh, dioRubbleMesh]) {
+      if (!mesh) continue;
+      mesh.removeFromParent();
+      mesh.dispose();
+    }
+    dioRockMesh = null;
+    dioRubbleMesh = null;
+    dioPoolCapacity = 0;
+  };
+  tracker.add(disposeDioramaTerrainPools);
+
+  const ensureDioramaTerrainPools = (assets: DioramaAssets, capacity: number) => {
+    if (capacity <= dioPoolCapacity && dioRockMesh && dioRubbleMesh) return;
+    disposeDioramaTerrainPools();
+    dioPoolCapacity = capacity;
+    dioRockMesh = new InstancedMesh(assets.rockGeo, assets.rockMat, capacity);
+    dioRubbleMesh = new InstancedMesh(assets.rubbleGeo, assets.rubbleMat, capacity);
+    for (const mesh of [dioRockMesh, dioRubbleMesh]) {
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.frustumCulled = false;
+      mesh.count = 0;
+      dioramaWorld.add(mesh);
+    }
+  };
+
+  const refreshWorldStyle = () => {
+    tacticalWorld.visible = currentStyle === 'tactical';
+    dioramaWorld.visible = currentStyle === 'diorama';
+    applyLighting();
   };
 
   // Shared Agent, payload, halo, and ground-ring geometries & materials.
@@ -561,6 +781,27 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const agentMat = new MeshStandardMaterial({ color: 0xffffff, roughness: 0.52, metalness: 0.18 });
   const mechGeometries = createMechGeometries();
   const mechMat = createMechMaterial();
+  const contactShadowGeo = createContactShadowGeometry();
+  const contactShadowMat = new MeshBasicMaterial({
+    color: 0x000000,
+    vertexColors: true,
+    transparent: true,
+    depthWrite: false,
+  });
+  const headlampGeo = createHeadlampConeGeometry();
+  const headlampMat = new MeshBasicMaterial({
+    color: '#ffe4bd',
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.3,
+    blending: AdditiveBlending,
+    depthWrite: false,
+    side: DoubleSide,
+  });
+  tracker.add(() => contactShadowGeo.dispose());
+  tracker.add(() => contactShadowMat.dispose());
+  tracker.add(() => headlampGeo.dispose());
+  tracker.add(() => headlampMat.dispose());
   const beaconHaloMat = new MeshBasicMaterial({ color: 0xffffff });
   const orePayloadMat = new MeshStandardMaterial({ color: palette.ore, roughness: 0.35, metalness: 0.25 });
   const rubblePayloadMat = new MeshStandardMaterial({ color: palette.rubble, roughness: 0.92, metalness: 0.04 });
@@ -584,6 +825,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   let agentPoolCapacity = 0;
   let agentPools: AgentPools | null = null;
   let dioramaPools: DioramaPools | null = null;
+  let dioramaExtras: DioramaAgentExtras | null = null;
   let pickTargets: InstancedMesh[] = [];
   let scoutIds = new Int32Array(0);
   let haulerIds = new Int32Array(0);
@@ -635,8 +877,15 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
         pool.rig.dispose();
       }
     }
+    if (dioramaExtras) {
+      for (const mesh of Object.values(dioramaExtras)) {
+        mesh.removeFromParent();
+        mesh.dispose();
+      }
+    }
     agentPools = null;
     dioramaPools = null;
+    dioramaExtras = null;
     pickTargets = [];
     pickIdMap.clear();
     agentPoolCapacity = 0;
@@ -660,7 +909,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   };
 
   const ensureAgentPools = (needed: number): AgentPools => {
-    if (needed <= agentPoolCapacity && agentPools && dioramaPools) return agentPools;
+    if (needed <= agentPoolCapacity && agentPools && dioramaPools && dioramaExtras) return agentPools;
     disposeAgentPools();
     agentPoolCapacity = Math.max(128, Math.ceil(needed * 1.5));
 
@@ -686,6 +935,10 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       digger: mechPool('digger'),
       beacon: mechPool('beacon'),
       guard: mechPool('guard'),
+    };
+    dioramaExtras = {
+      contactShadow: createAgentInstancedMesh(contactShadowGeo, contactShadowMat, agentPoolCapacity, false, dioramaAgents),
+      headlamp: createAgentInstancedMesh(headlampGeo, headlampMat, agentPoolCapacity, false, dioramaAgents),
     };
     scoutIds = new Int32Array(agentPoolCapacity);
     haulerIds = new Int32Array(agentPoolCapacity);
@@ -934,6 +1187,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     let haloCount = 0;
     let fleetRingCount = 0;
     let blockedRingCount = 0;
+    let shadowCount = 0;
+    let headlampCount = 0;
 
     const haloYaw = snap.ambientTime * BEACON_HALO_SPIN;
     const isDiorama = currentStyle === 'diorama' && dioramaPools != null && animFrame != null;
@@ -1001,6 +1256,21 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
         rolePool.chassis.setColorAt(roleIdx, scratchColor);
         rolePool.rig.setMatrixAt(roleIdx, scratchMat);
         rolePool.rig.setColorAt(roleIdx, scratchColor);
+        if (dioramaExtras) {
+          // Contact shadow: a soft disc grounding the mech, sized to its body.
+          scratchPos.set(p.wx, 0.012, p.wz);
+          scratchScale.set(xzScale, 1, xzScale);
+          scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
+          dioramaExtras.contactShadow.setMatrixAt(shadowCount++, scratchMat);
+          if (p.role === 'scout') {
+            // Headlamp pool cast forward along the Scout's heading.
+            scratchPos.set(p.wx, 0.016, p.wz);
+            scratchQuat.setFromAxisAngle(scratchUp, p.yaw);
+            scratchScale.set(1, 1, 1);
+            scratchMat.compose(scratchPos, scratchQuat, scratchScale);
+            dioramaExtras.headlamp.setMatrixAt(headlampCount++, scratchMat);
+          }
+        }
 
         if (p.carryingOre) {
           scratchPos.set(p.wx, 0.66 + pose.payloadLift + pose.bodyLift, p.wz);
@@ -1102,6 +1372,10 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       finalizeInstancedMesh(dioramaPools.beacon.rig, beaconCount, true);
       finalizeInstancedMesh(dioramaPools.guard.chassis, guardCount, true);
       finalizeInstancedMesh(dioramaPools.guard.rig, guardCount, true);
+      if (dioramaExtras) {
+        finalizeInstancedMesh(dioramaExtras.contactShadow, shadowCount, false);
+        finalizeInstancedMesh(dioramaExtras.headlamp, headlampCount, false);
+      }
     } else {
       finalizeInstancedMesh(pools.scout, scoutCount, true);
       finalizeInstancedMesh(pools.hauler, haulerCount, true);
@@ -1148,6 +1422,36 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     }
     fogMesh.count = snap.fogCount;
     fogMesh.instanceMatrix.needsUpdate = true;
+
+    if (dio) applyDioramaTerrain(dio, snap, gridSize);
+  };
+
+  /** Basalt columns and Rubble mounds, varied per cell; unseen cells are already absent from the snapshot. */
+  const applyDioramaTerrain = (assets: DioramaAssets, snap: TerrainSnapshot, gridSize: number) => {
+    ensureDioramaTerrainPools(assets, gridSize);
+    if (!dioRockMesh || !dioRubbleMesh) return;
+    for (let i = 0; i < snap.rockCount; i++) {
+      const v = i * 3;
+      scratchPos.set(snap.rockCoords[i * 2], 0, snap.rockCoords[i * 2 + 1]);
+      scratchQuat.setFromAxisAngle(scratchUp, snap.rockVariants[v + 1] * (Math.PI / 2));
+      scratchScale.set(1, ROCK_HEIGHT * snap.rockVariants[v], 1);
+      scratchMat.compose(scratchPos, scratchQuat, scratchScale);
+      dioRockMesh.setMatrixAt(i, scratchMat);
+      dioRockMesh.setColorAt(i, scratchColor.setScalar(snap.rockVariants[v + 2]));
+    }
+    finalizeInstancedMesh(dioRockMesh, snap.rockCount, true);
+
+    for (let i = 0; i < snap.rubbleCount; i++) {
+      const o = i * 3;
+      const v = i * 2;
+      scratchPos.set(snap.rubbleData[o], 0, snap.rubbleData[o + 1]);
+      scratchQuat.setFromAxisAngle(scratchUp, snap.rubbleVariants[v] * (Math.PI / 2));
+      scratchScale.set(0.98, RUBBLE_HEIGHT * snap.rubbleData[o + 2] * 1.1, 0.98);
+      scratchMat.compose(scratchPos, scratchQuat, scratchScale);
+      dioRubbleMesh.setMatrixAt(i, scratchMat);
+      dioRubbleMesh.setColorAt(i, scratchColor.setScalar(snap.rubbleVariants[v + 1]));
+    }
+    finalizeInstancedMesh(dioRubbleMesh, snap.rubbleCount, true);
   };
 
   const applyWorldLayersSnapshot = (snap: WorldLayersSnapshot) => {
@@ -1245,10 +1549,12 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     depositActiveLines.commit();
     depositDepletedLines.commit();
 
-    if (snap.oreChunkCount > 0 || oreChunkPool.mesh) {
-      if (snap.oreChunkCount > 0) {
-        const { mesh } = oreChunkPool.ensure(snap.oreChunkCount);
-        for (let i = 0; i < snap.oreChunkCount; i++) {
+    // Diorama 3D draws deposits as crystals, so only loose (dropped) Ore stays as chunks there.
+    const chunkCount = currentStyle === 'diorama' ? snap.droppedChunkCount : snap.oreChunkCount;
+    if (chunkCount > 0 || oreChunkPool.mesh) {
+      if (chunkCount > 0) {
+        const { mesh } = oreChunkPool.ensure(chunkCount);
+        for (let i = 0; i < chunkCount; i++) {
           const o = i * 4;
           const s = snap.oreChunkData[o + 2];
           scratchPos.set(snap.oreChunkData[o], 0.13 * s, snap.oreChunkData[o + 1]);
@@ -1258,8 +1564,10 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
           mesh.setMatrixAt(i, scratchMat);
         }
       }
-      if (oreChunkPool.mesh) finalizeInstancedMesh(oreChunkPool.mesh, snap.oreChunkCount, false);
+      if (oreChunkPool.mesh) finalizeInstancedMesh(oreChunkPool.mesh, chunkCount, false);
     }
+
+    if (currentStyle === 'diorama' && dio) applyDioramaWorld(dio, snap);
 
     // 7. Radio ping Signals (expanding translucent rings & domes).
     if (snap.radioPingCount > 0 || pingRingPool.mesh || pingDomePool.mesh) {
@@ -1304,6 +1612,84 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     beaconDimLines.commit();
   };
 
+  /** Ore crystal clusters and Base stations: drawn from the Visibility-gated world snapshot only. */
+  const applyDioramaWorld = (assets: DioramaAssets, snap: WorldLayersSnapshot) => {
+    let shardTotal = 0;
+    for (let i = 0; i < snap.crystalCount; i++) shardTotal += snap.crystals[i].shards;
+    if (shardTotal > 0 || assets.crystals.mesh) {
+      if (shardTotal > 0) {
+        const { mesh } = assets.crystals.ensure(shardTotal);
+        let n = 0;
+        for (let i = 0; i < snap.crystalCount; i++) {
+          const c = snap.crystals[i];
+          const spread = Math.min(1.3, 0.45 + 0.25 * c.radius);
+          // Shards beyond the first spiral outward, so a depleting deposit sheds its outer shards first.
+          const glow = c.brightness * (1 + 0.6 * c.shimmer);
+          for (let k = 0; k < c.shards; k++) {
+            const h1 = cellHash(c.seed, k, 7);
+            const h2 = cellHash(c.seed, k, 8);
+            const angle = c.seed * 1.618 + k * 2.39996;
+            const rr = k === 0 ? 0 : spread * (0.28 + 0.72 * Math.sqrt(k / CRYSTAL_MAX_SHARDS));
+            const ca = Math.cos(angle);
+            const sa = Math.sin(angle);
+            const tilt = k === 0 ? 0.06 : 0.22 + 0.28 * h2;
+            scratchPos.set(c.wx + ca * rr, 0, c.wz + sa * rr);
+            scratchOffset.set(sa, 0, -ca);
+            scratchQuat.setFromAxisAngle(scratchOffset, tilt);
+            const height = k === 0 ? 1.1 : 0.6 + 0.4 * h1;
+            const width = 1 + 0.5 * h2;
+            scratchScale.set(width, height, width);
+            scratchMat.compose(scratchPos, scratchQuat, scratchScale);
+            mesh.setMatrixAt(n, scratchMat);
+            mesh.setColorAt(n, scratchColor.setScalar(glow));
+            n++;
+          }
+        }
+      }
+      if (assets.crystals.mesh) finalizeInstancedMesh(assets.crystals.mesh, shardTotal, true);
+    }
+
+    let fillCount = 0;
+    let strobeCount = 0;
+    if (snap.baseCount > 0 || assets.frames.mesh) {
+      if (snap.baseCount > 0) {
+        const frames = assets.frames.ensure(snap.baseCount).mesh;
+        const fills = assets.fills.ensure(snap.baseCount).mesh;
+        const strobes = assets.strobes.ensure(snap.baseCount).mesh;
+        for (let i = 0; i < snap.baseCount; i++) {
+          const b = snap.bases[i];
+          scratchPos.set(b.wx, 0, b.wz);
+          scratchScale.set(1, 1, 1);
+          scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
+          frames.setMatrixAt(i, scratchMat);
+          frames.setColorAt(i, scratchColor.set(b.color));
+
+          if (b.fill > 0.001) {
+            scratchPos.set(b.wx - BASE_CORNER, HOPPER_FLOOR_Y, b.wz - BASE_CORNER);
+            scratchScale.set(1, b.fill * HOPPER_FILL_HEIGHT, 1);
+            scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
+            fills.setMatrixAt(fillCount, scratchMat);
+            fills.setColorAt(fillCount, scratchColor.setScalar(1.15));
+            fillCount++;
+          }
+
+          if (b.alarm > 0) {
+            scratchPos.set(b.wx + BASE_CORNER, STROBE_Y, b.wz - BASE_CORNER);
+            const pulse = 1 + 0.45 * b.alarm;
+            scratchScale.set(pulse, pulse, pulse);
+            scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
+            strobes.setMatrixAt(strobeCount, scratchMat);
+            strobes.setColorAt(strobeCount, scratchColor.copy(dangerColor).multiplyScalar(0.35 + 0.65 * b.alarm));
+            strobeCount++;
+          }
+        }
+      }
+      if (assets.frames.mesh) finalizeInstancedMesh(assets.frames.mesh, snap.baseCount, true);
+      if (assets.fills.mesh) finalizeInstancedMesh(assets.fills.mesh, fillCount, true);
+      if (assets.strobes.mesh) finalizeInstancedMesh(assets.strobes.mesh, strobeCount, true);
+    }
+  };
+
   const applyPaletteColors = (p: Palette) => {
     bgColor.set(p.bg);
     hemiLight.groundColor.set(p.bg);
@@ -1331,10 +1717,24 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     trailColor.set(p.trail);
     fleetBColor.set(p.fleetB);
     dangerColor.set(p.danger);
+    if (dio) {
+      (dio.ground.material as MeshStandardMaterial).color.set(p.ground);
+      dio.rockMat.color.set(p.rock);
+      dio.rubbleMat.color.set(p.rubble);
+      dio.crystalMat.color.set(p.ore);
+      dio.crystalMat.emissive.set(p.ore);
+    }
+    applyLighting();
   };
 
   const configureMapExtents = (w: number, h: number) => {
     groundMesh.scale.set(w, 1, h);
+    if (dio) {
+      dio.ground.scale.set(w, 1, h);
+      for (const t of dio.groundMaps) t.repeat.set(w / 5, h / 5);
+    }
+    rimLight.position.set(-w * 0.45, Math.max(w, h) * 0.4, -h * 0.55);
+    rimLight.target.position.set(0, 0, 0);
     const halfW = w / 2;
     const halfH = h / 2;
     const extent = Math.max(halfW, halfH) + 8;
@@ -1633,6 +2033,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     cameraDirty = true;
   };
 
+  if (currentStyle === 'diorama') ensureDiorama();
+  refreshWorldStyle();
   configureMapExtents(sim0.grid.w, sim0.grid.h);
   resize();
   applyPose(camera2dTo3d(initialCamera2D, size.w, size.h, sim0.grid));
@@ -1844,7 +2246,16 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     setStyle(style: Map3DStyle) {
       if (currentStyle === style) return;
       currentStyle = style;
+      if (style === 'diorama' && !dio) {
+        ensureDiorama();
+        const s = simRef.current ?? sim0;
+        configureMapExtents(s.grid.w, s.grid.h);
+        applyPaletteColors(palette);
+      }
       refreshAgentStyle();
+      refreshWorldStyle();
+      // Rebuild terrain instances for the new preset on the next frame.
+      terrainCache.reset();
       cameraDirty = true;
     },
     zoomBy(factor: number) {

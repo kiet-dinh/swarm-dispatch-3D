@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { LEVELS, PING_TICKS, createSim, levelSeed, reach, step, withDefaults } from '../sim';
+import { LEVELS, PING_TICKS, TPS, createSim, levelSeed, reach, step, withDefaults } from '../sim';
 import { cellToWorld } from './sceneController';
 import { SCENT_COLOR_DANGER, SCENT_COLOR_FLEET_B, SCENT_COLOR_TRAIL, WorldLayers3D } from './worldLayers';
 import type { WorldLayersPalette } from './worldLayers';
@@ -593,5 +593,156 @@ describe('WorldLayers3D — Signals, Stigmergy, Ore deposits & Base markers', ()
       cellPx: 12,
     });
     expect(f1VisibleSnap.beaconLinkCount).toBe(1);
+  });
+});
+
+describe('WorldLayers3D — Diorama 3D crystalline Ore & Base stations', () => {
+  const opts = { dtMs: 16, speed: 1 as const, running: true, viewFleet: null, cellPx: 12 };
+
+  /** Show only the first deposit (on a seen cell), so crystal counts are exact. */
+  function soloDeposit(sim: ReturnType<typeof createSim>) {
+    const d = sim.deposits.find((dep) => !dep.dropped && sim.shown[sim.grid.idx(dep.x, dep.y)]) ?? sim.deposits[0];
+    sim.shown[sim.grid.idx(d.x, d.y)] = 1;
+    for (const other of sim.deposits) {
+      if (other === d) continue;
+      other.seen = false;
+      other.rivalSeen = false;
+    }
+    d.seen = true;
+    return d;
+  }
+
+  it('sheds crystal shards as a deposit depletes: 7 full, 4 at half, 1 at its last unit, none when empty', () => {
+    const { level, idx } = levelById('first-light');
+    const sim = createSim(level, withDefaults(level), levelSeed(idx));
+    const d = soloDeposit(sim);
+    d.amt0 = 100;
+    const layers = new WorldLayers3D();
+    const shardsAt = (amt: number) => {
+      d.amt = amt;
+      const snap = layers.update(sim, PALETTE, opts);
+      return snap.crystalCount === 0 ? 0 : snap.crystals[0].shards;
+    };
+    expect(shardsAt(100)).toBe(7);
+    expect(shardsAt(50)).toBe(4);
+    expect(shardsAt(1)).toBe(1);
+    expect(shardsAt(0)).toBe(0);
+
+    d.amt = 50;
+    const c = layers.update(sim, PALETTE, opts).crystals[0];
+    const expected = cellToWorld(d.x + 0.5, d.y + 0.5, sim.grid);
+    expect(c.wx).toBeCloseTo(expected.x, 5);
+    expect(c.wz).toBeCloseTo(expected.z, 5);
+  });
+
+  it('emits zero crystals on an unseen cell, in every view, even for a deposit flagged seen', () => {
+    const { level, idx } = levelById('contested-ground');
+    const sim = createSim(level, withDefaults(level), levelSeed(idx));
+    const d = soloDeposit(sim);
+    d.amt = d.amt0;
+    const layers = new WorldLayers3D();
+    expect(layers.update(sim, PALETTE, opts).crystalCount).toBe(1);
+
+    const cell = sim.grid.idx(d.x, d.y);
+    sim.shown[cell] = 0;
+    for (const f of sim.fleets) f.seen[cell] = 0;
+    d.rivalSeen = true;
+    for (const viewFleet of [null, 0, sim.fleets.find((f) => f.opponent)!.id]) {
+      expect(layers.update(sim, PALETTE, { ...opts, viewFleet }).crystalCount).toBe(0);
+    }
+  });
+
+  it('shimmers a crystal only while its deposit is regrowing in place', () => {
+    const regrowLevel = levelById('boom-and-bust');
+    const sim = createSim(regrowLevel.level, withDefaults(regrowLevel.level), levelSeed(regrowLevel.idx));
+    expect(sim.fleets[0].cfg.growth?.regrow ?? 0).toBeGreaterThan(0);
+    const d = soloDeposit(sim);
+    const layers = new WorldLayers3D();
+
+    d.amt = Math.ceil(d.amt0 / 2);
+    expect(layers.update(sim, PALETTE, opts).crystals[0].shimmer).toBeGreaterThan(0);
+    d.amt = d.amt0;
+    expect(layers.update(sim, PALETTE, opts).crystals[0].shimmer).toBe(0);
+
+    const still = levelById('first-light');
+    const fixed = createSim(still.level, withDefaults(still.level), levelSeed(still.idx));
+    const fd = soloDeposit(fixed);
+    fd.amt = Math.ceil(fd.amt0 / 2);
+    expect(new WorldLayers3D().update(fixed, PALETTE, opts).crystals[0].shimmer).toBe(0);
+  });
+
+  it('dims a fading deposit on the colony schedule: full brightness before it starts, 0.4632 once faded to fadeTo 0.024', () => {
+    const { level, idx } = levelById('evolution');
+    const sim = createSim(level, withDefaults(level), levelSeed(idx));
+    const d = soloDeposit(sim);
+    d.fades = true;
+    sim.fleets[0].cfg.evolve = { mutation: 0, fade: 10, fadeFor: 10 };
+    const layers = new WorldLayers3D();
+
+    expect(layers.update(sim, PALETTE, opts).crystals[0].brightness).toBe(1);
+    sim.tick = 30 * TPS;
+    // 0.45 + 0.55 * fadeTo (0.024), the evolution level's own floor.
+    expect(layers.update(sim, PALETTE, opts).crystals[0].brightness).toBeCloseTo(0.4632, 4);
+    d.fades = false;
+    expect(layers.update(sim, PALETTE, opts).crystals[0].brightness).toBe(1);
+  });
+
+  it('fills the Base Ore hopper from the store on growth missions (6 births full) and from delivered/quota elsewhere', () => {
+    const grow = levelById('boom-and-bust');
+    const colony = createSim(grow.level, withDefaults(grow.level), levelSeed(grow.idx));
+    const cost = colony.fleets[0].cfg.growth!.cost;
+    const layers = new WorldLayers3D();
+    colony.fleets[0].store = cost * 3;
+    expect(layers.update(colony, PALETTE, opts).bases[0].fill).toBeCloseTo(0.5, 5);
+    colony.fleets[0].store = cost * 60;
+    expect(layers.update(colony, PALETTE, opts).bases[0].fill).toBe(1);
+
+    const quota = levelById('first-light');
+    const run = createSim(quota.level, withDefaults(quota.level), levelSeed(quota.idx));
+    expect(run.quota).toBeGreaterThan(0);
+    run.fleets[0].delivered = run.quota / 4;
+    expect(new WorldLayers3D().update(run, PALETTE, opts).bases[0].fill).toBeCloseTo(0.25, 5);
+  });
+
+  it('pulses the Base alarm strobe only while fleet.alarm > 0, holding its phase on Pause', () => {
+    const { level, idx } = levelById('first-light');
+    const sim = createSim(level, withDefaults(level), levelSeed(idx));
+    const layers = new WorldLayers3D();
+    sim.fleets[0].alarm = 0;
+    expect(layers.update(sim, PALETTE, opts).bases[0].alarm).toBe(0);
+
+    sim.fleets[0].alarm = 2;
+    const pulses = new Set<number>();
+    for (let k = 0; k < 12; k++) {
+      const a = layers.update(sim, PALETTE, { ...opts, dtMs: 70 }).bases[0].alarm;
+      expect(a).toBeGreaterThanOrEqual(0.25);
+      expect(a).toBeLessThanOrEqual(1);
+      pulses.add(Number(a.toFixed(3)));
+    }
+    expect(pulses.size).toBeGreaterThan(3);
+
+    const paused = { ...opts, dtMs: 70, running: false };
+    const held = layers.update(sim, PALETTE, paused).bases[0].alarm;
+    expect(layers.update(sim, PALETTE, paused).bases[0].alarm).toBe(held);
+  });
+
+  it('packs loose (dropped) Ore chunks first so Diorama 3D can keep them while deposits become crystals', () => {
+    const { level, idx } = levelById('first-light');
+    const sim = createSim(level, withDefaults(level), levelSeed(idx));
+    const d = soloDeposit(sim);
+    d.amt = d.amt0;
+    const base = sim.fleets[0].base;
+    sim.deposits.push({
+      id: 998, x: base.x, y: base.y, r: 0.5, amt: 2, amt0: 2, seen: true, rivalSeen: false, announced: false,
+      dots: [[0.1, -0.1], [-0.2, 0.2], [0.2, 0.1]], dropped: true,
+    });
+    const snap = new WorldLayers3D().update(sim, PALETTE, opts);
+    expect(snap.droppedChunkCount).toBe(2);
+    expect(snap.oreChunkCount).toBeGreaterThan(2);
+    const pile = cellToWorld(base.x + 0.5, base.y + 0.5, sim.grid);
+    for (let k = 0; k < 2; k++) {
+      expect(Math.abs(snap.oreChunkData[k * 4] - pile.x)).toBeLessThan(0.5);
+      expect(Math.abs(snap.oreChunkData[k * 4 + 1] - pile.z)).toBeLessThan(0.5);
+    }
   });
 });

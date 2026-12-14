@@ -1,5 +1,5 @@
 import { PING_TICKS, TPS, cfgOf, reach, rivalFleet } from '../sim';
-import type { Agent, Sim } from '../sim';
+import type { Agent, Deposit, Fleet, Sim } from '../sim';
 import type { Speed } from '../game/frame';
 import { isSnappedSpeed } from './agentMirror';
 
@@ -37,6 +37,10 @@ export interface ProjectedBase {
   opponent: boolean;
   dashed: boolean;
   color: string;
+  /** 0..1: how full the Diorama 3D Ore hopper stands (`baseFill`). */
+  fill: number;
+  /** 0 with no alarm; while `fleet.alarm > 0`, a 0.25..1 strobe pulse (frozen on Pause). */
+  alarm: number;
 }
 
 export interface ProjectedLiveLink {
@@ -55,6 +59,25 @@ export interface ProjectedDepositPerimeter {
   depleted: boolean;
   color: string;
   opacity: number;
+}
+
+/** Shards in a full Diorama 3D Ore crystal cluster. */
+export const CRYSTAL_MAX_SHARDS = 7;
+
+/** A deposit drawn as a crystal cluster in Diorama 3D: its shards track what is left of it. */
+export interface ProjectedCrystal {
+  wx: number;
+  wz: number;
+  /** Deposit radius in cells, for spreading the shards. */
+  radius: number;
+  /** 1..CRYSTAL_MAX_SHARDS: shards left, from `amt / amt0`. */
+  shards: number;
+  /** Stable per-deposit seed for shard placement. */
+  seed: number;
+  /** 0 unless the deposit is regrowing in place; then a 0.35..1 pulse (frozen on Pause). */
+  shimmer: number;
+  /** 1, or less for a deposit whose regrowth fades (`DepositSpec.fades`) as the colony's schedule runs. */
+  brightness: number;
 }
 
 export interface ProjectedRadioPing {
@@ -102,6 +125,11 @@ export interface WorldLayersSnapshot {
   /** Packed [wx, wz, scale, yaw, ...] for remaining Ore chunks (deposits + dropped Ore). */
   oreChunkData: Float32Array;
   oreChunkCount: number;
+  /** Leading entries of `oreChunkData` that are loose (dropped) Ore rather than a deposit's own chunks. */
+  droppedChunkCount: number;
+  /** Reusable pool of seen, non-empty Ore deposits as Diorama 3D crystal clusters (valid indices: 0 .. crystalCount - 1). */
+  crystals: readonly ProjectedCrystal[];
+  crystalCount: number;
   /** Reusable pool of deduplicated, animated radio ping Signals (valid indices: 0 .. radioPingCount - 1). */
   radioPings: readonly ProjectedRadioPing[];
   radioPingCount: number;
@@ -112,6 +140,46 @@ export interface WorldLayersSnapshot {
 
 function fleetHue(s: Sim, fleetId: number, ownColor: string, palette: WorldLayersPalette): string {
   return s.fleets[fleetId].opponent ? palette.danger : fleetId > 0 ? palette.fleetB : ownColor;
+}
+
+/** Shards left in a crystal cluster: none when empty, at least one while any Ore remains. */
+function crystalShards(amt: number, amt0: number): number {
+  if (amt <= 0 || amt0 <= 0) return 0;
+  return Math.max(1, Math.min(CRYSTAL_MAX_SHARDS, Math.ceil((amt / amt0) * CRYSTAL_MAX_SHARDS)));
+}
+
+/** Whether the world is growing this deposit back right now, by the same rule the Sim uses (read-only). */
+function regrowing(s: Sim, d: Deposit): boolean {
+  const o = s.level.ore;
+  if (o?.rule !== 'regrow' || d.amt >= d.amt0) return false;
+  const growth = s.fleets[0]?.cfg.growth;
+  const rate = growth?.regrow ?? 0;
+  const seep = growth?.seep ?? o.seep ?? 0;
+  return (rate > 0 && d.amt > 0) || seep > 0 || (d.per ?? 0) > 0;
+}
+
+/** The share of its regrowth a fading deposit keeps now, by the same schedule the Sim uses (read-only). */
+function fadeShare(s: Sim): number {
+  const e = s.fleets[0]?.cfg.evolve;
+  if (!e?.fade) return 1;
+  const t = s.tick / TPS - e.fade;
+  if (t <= 0) return 1;
+  const low = s.level.ore?.fadeTo ?? 0;
+  return 1 + (low - 1) * Math.min(1, t / Math.max(1, e.fadeFor));
+}
+
+/** Births' worth of Ore in store that fills the hopper, on missions where the colony grows. */
+export const HOPPER_FULL_BIRTHS = 6;
+
+/**
+ * How full a Base's Ore hopper looks: the store (in births) where the colony grows, else Ore delivered against the
+ * quota, else (an experiment with no quota) an easing curve of Ore delivered. Drawing only.
+ */
+function baseFill(s: Sim, f: Fleet): number {
+  const cost = f.cfg.growth?.cost ?? 0;
+  if (s.level.growth && cost > 0) return Math.min(1, Math.max(0, f.store / (cost * HOPPER_FULL_BIRTHS)));
+  if (s.quota > 0) return Math.min(1, Math.max(0, f.delivered / s.quota));
+  return 1 - Math.exp(-Math.max(0, f.delivered) / 40);
 }
 
 function growFloat32(buf: Float32Array<ArrayBuffer>, neededFloats: number, minLen: number): Float32Array<ArrayBuffer> {
@@ -139,6 +207,9 @@ export class WorldLayers3D {
   private liveLinkPool: ProjectedLiveLink[] = [];
   private depositPerimeterPool: ProjectedDepositPerimeter[] = [];
   private oreChunkData = new Float32Array(0);
+  private crystalPool: ProjectedCrystal[] = [];
+  /** Seconds of unpaused animation, for crystal shimmer. */
+  private ambientSec = 0;
   private radioPingPool: ProjectedRadioPing[] = [];
   private beaconLinkPool: ProjectedBeaconLink[] = [];
   private drawnPingX: number[] = [];
@@ -177,6 +248,11 @@ export class WorldLayers3D {
     this.surveyTotal = total;
   }
 
+  private alarmPulse(f: Fleet): number {
+    if (!(f.alarm > 0)) return 0;
+    return 0.25 + 0.375 * (1 + Math.sin(this.ambientSec * 7.5 + f.id * 2.1));
+  }
+
   private writeOreChunk(offset: number, wx: number, wz: number, scale: number, yaw: number): number {
     if (offset + 4 > this.oreChunkData.length) {
       this.oreChunkData = growFloat32(this.oreChunkData, offset + 4, 512);
@@ -200,6 +276,7 @@ export class WorldLayers3D {
     const active = running && !s.over;
     const safeDtMs = Math.max(0, dtMs);
     let tickFrac = 0;
+    if (active && !snapped) this.ambientSec += safeDtMs / 1000;
     if (!snapped) {
       const tickDurationMs = 1000 / (TPS * speed);
       if (active) {
@@ -276,7 +353,7 @@ export class WorldLayers3D {
       if (f.opponent || ((f.id || vf != null) && !seen[s.grid.idx(b.x, b.y)])) continue;
       let slot = this.basePool[baseCount];
       if (!slot) {
-        slot = { wx: 0, wz: 0, fleet: 0, opponent: false, dashed: false, color: palette.ink };
+        slot = { wx: 0, wz: 0, fleet: 0, opponent: false, dashed: false, color: palette.ink, fill: 0, alarm: 0 };
         this.basePool.push(slot);
       }
       slot.wx = b.x + 0.5 - halfW;
@@ -285,13 +362,15 @@ export class WorldLayers3D {
       slot.opponent = false;
       slot.dashed = false;
       slot.color = fleetHue(s, f.id, palette.ink, palette);
+      slot.fill = baseFill(s, f);
+      slot.alarm = this.alarmPulse(f);
       baseCount++;
     }
     const rival = rivalFleet(s);
     if (rival && seen[s.grid.idx(rival.base.x, rival.base.y)]) {
       let slot = this.basePool[baseCount];
       if (!slot) {
-        slot = { wx: 0, wz: 0, fleet: 0, opponent: true, dashed: true, color: palette.danger };
+        slot = { wx: 0, wz: 0, fleet: 0, opponent: true, dashed: true, color: palette.danger, fill: 0, alarm: 0 };
         this.basePool.push(slot);
       }
       slot.wx = rival.base.x + 0.5 - halfW;
@@ -300,6 +379,8 @@ export class WorldLayers3D {
       slot.opponent = true;
       slot.dashed = true;
       slot.color = palette.danger;
+      slot.fill = baseFill(s, rival);
+      slot.alarm = this.alarmPulse(rival);
       baseCount++;
     }
 
@@ -329,60 +410,86 @@ export class WorldLayers3D {
     const rivalView = vf != null && s.fleets[vf].opponent;
     let depositPerimeterCount = 0;
     let oreChunkOffset = 0;
-    for (let di = 0; di < s.deposits.length; di++) {
-      const d = s.deposits[di];
-      const shown =
-        vf == null
-          ? d.seen || d.rivalSeen
-          : rivalView
-            ? d.rivalSeen
-            : d.seen && Boolean(seen[s.grid.idx(d.x, d.y)]);
-      if (!shown) continue;
+    let crystalCount = 0;
+    let droppedChunkCount = 0;
+    // Two passes: loose (dropped) Ore first, so its chunks lead oreChunkData, then the map's deposits.
+    for (let pass = 0; pass < 2; pass++) {
+      if (pass === 1) droppedChunkCount = oreChunkOffset / 4;
+      for (let di = 0; di < s.deposits.length; di++) {
+        const d = s.deposits[di];
+        if (Boolean(d.dropped) !== (pass === 0)) continue;
+        const shown =
+          vf == null
+            ? d.seen || d.rivalSeen
+            : rivalView
+              ? d.rivalSeen
+              : d.seen && Boolean(seen[s.grid.idx(d.x, d.y)]);
+        if (!shown) continue;
 
-      const wx = d.x + 0.5 - halfW;
-      const wz = d.y + 0.5 - halfH;
+        const wx = d.x + 0.5 - halfW;
+        const wz = d.y + 0.5 - halfH;
 
-      if (d.dropped) {
-        if (d.amt <= 0) continue;
-        const count = Math.min(d.amt, d.dots.length);
-        for (let k = 0; k < count; k++) {
+        if (d.dropped) {
+          if (d.amt <= 0) continue;
+          const count = Math.min(d.amt, d.dots.length);
+          for (let k = 0; k < count; k++) {
+            const [ox, oy] = d.dots[k];
+            oreChunkOffset = this.writeOreChunk(
+              oreChunkOffset,
+              wx + ox,
+              wz + oy,
+              1.18,
+              (d.id * 1.7 + k * 2.3) % (Math.PI * 2),
+            );
+          }
+          continue;
+        }
+
+        const depleted = d.amt <= 0;
+        let pSlot = this.depositPerimeterPool[depositPerimeterCount];
+        if (!pSlot) {
+          pSlot = { wx: 0, wz: 0, radius: 0, depleted: false, color: palette.ore, opacity: 0.35 };
+          this.depositPerimeterPool.push(pSlot);
+        }
+        pSlot.wx = wx;
+        pSlot.wz = wz;
+        pSlot.radius = d.r + 0.9;
+        pSlot.depleted = depleted;
+        pSlot.color = palette.ore;
+        pSlot.opacity = depleted ? 0.15 : 0.35;
+        depositPerimeterCount++;
+
+        const shards = crystalShards(d.amt, d.amt0);
+        // Crystals are geometry on the cell itself: gate them on the cell's own Visibility, not only the deposit's flag.
+        if (shards > 0 && seen[s.grid.idx(d.x, d.y)]) {
+          let cSlot = this.crystalPool[crystalCount];
+          if (!cSlot) {
+            cSlot = { wx: 0, wz: 0, radius: 0, shards: 0, seed: 0, shimmer: 0, brightness: 1 };
+            this.crystalPool.push(cSlot);
+          }
+          cSlot.wx = wx;
+          cSlot.wz = wz;
+          cSlot.radius = d.r;
+          cSlot.shards = shards;
+          cSlot.seed = d.id;
+          cSlot.brightness = d.fades ? 0.45 + 0.55 * fadeShare(s) : 1;
+          cSlot.shimmer = regrowing(s, d) ? 0.35 + 0.325 * (1 + Math.sin(this.ambientSec * 2.4 + d.id * 1.7)) : 0;
+          crystalCount++;
+        }
+
+        const n = d.amt > 0 && d.amt0 > 0 ? Math.min(d.dots.length, Math.ceil((d.amt / d.amt0) * d.dots.length)) : 0;
+        for (let k = 0; k < n; k++) {
           const [ox, oy] = d.dots[k];
           oreChunkOffset = this.writeOreChunk(
             oreChunkOffset,
             wx + ox,
             wz + oy,
-            1.18,
-            (d.id * 1.7 + k * 2.3) % (Math.PI * 2),
+            1.0,
+            (d.id * 1.3 + k * 1.9) % (Math.PI * 2),
           );
         }
-        continue;
       }
 
-      const depleted = d.amt <= 0;
-      let pSlot = this.depositPerimeterPool[depositPerimeterCount];
-      if (!pSlot) {
-        pSlot = { wx: 0, wz: 0, radius: 0, depleted: false, color: palette.ore, opacity: 0.35 };
-        this.depositPerimeterPool.push(pSlot);
-      }
-      pSlot.wx = wx;
-      pSlot.wz = wz;
-      pSlot.radius = d.r + 0.9;
-      pSlot.depleted = depleted;
-      pSlot.color = palette.ore;
-      pSlot.opacity = depleted ? 0.15 : 0.35;
-      depositPerimeterCount++;
-
-      const n = d.amt > 0 && d.amt0 > 0 ? Math.min(d.dots.length, Math.ceil((d.amt / d.amt0) * d.dots.length)) : 0;
-      for (let k = 0; k < n; k++) {
-        const [ox, oy] = d.dots[k];
-        oreChunkOffset = this.writeOreChunk(
-          oreChunkOffset,
-          wx + ox,
-          wz + oy,
-          1.0,
-          (d.id * 1.3 + k * 1.9) % (Math.PI * 2),
-        );
-      }
     }
 
     // 7. Radio ping Signals: deduplicated per Fleet, expanding & decaying over PING_TICKS (frozen when paused).
@@ -488,6 +595,9 @@ export class WorldLayers3D {
       depositPerimeterCount,
       oreChunkData: this.oreChunkData,
       oreChunkCount: oreChunkOffset / 4,
+      droppedChunkCount,
+      crystals: this.crystalPool,
+      crystalCount,
       radioPings: this.radioPingPool,
       radioPingCount,
       beaconLinks: this.beaconLinkPool,

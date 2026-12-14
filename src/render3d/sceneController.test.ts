@@ -72,6 +72,52 @@ describe('3D terrain Visibility and Terrain Version caching', () => {
     }
   });
 
+  it('varies each rock column and Rubble mound by its own cell only, so lifting the fog never reshuffles the cliffs', () => {
+    const levelIndex = LEVELS.findIndex((l) => l.id === 'all-hands');
+    const sim = createSim(LEVELS[levelIndex], withDefaults(LEVELS[levelIndex]), levelSeed(levelIndex));
+    for (let k = 0; k < 300; k++) step(sim);
+    const variantsByCell = (snap: ReturnType<TerrainCache3D['update']>) => {
+      const out = new Map<string, string>();
+      for (let k = 0; k < snap.rockCount; k++) {
+        const key = `r${snap.rockCoords[k * 2]},${snap.rockCoords[k * 2 + 1]}`;
+        out.set(key, Array.from(snap.rockVariants.subarray(k * 3, k * 3 + 3)).join('|'));
+      }
+      for (let k = 0; k < snap.rubbleCount; k++) {
+        const key = `b${snap.rubbleData[k * 3]},${snap.rubbleData[k * 3 + 1]}`;
+        out.set(key, Array.from(snap.rubbleVariants.subarray(k * 2, k * 2 + 2)).join('|'));
+      }
+      return out;
+    };
+
+    const all = variantsByCell(new TerrainCache3D().update(sim, PALETTE, null));
+    const again = variantsByCell(new TerrainCache3D().update(sim, PALETTE, null));
+    expect(again).toEqual(all);
+
+    // Fleet 0 sees fewer cells; every cell it does see keeps the very same variant.
+    const fleetView = variantsByCell(new TerrainCache3D().update(sim, PALETTE, 0));
+    expect(fleetView.size).toBeGreaterThan(0);
+    for (const [key, v] of fleetView) expect(all.get(key)).toBe(v);
+
+    const snap = new TerrainCache3D().update(sim, PALETTE, null);
+    const heights = new Set<number>();
+    for (let k = 0; k < snap.rockCount; k++) {
+      const [height, turns, lum] = snap.rockVariants.subarray(k * 3, k * 3 + 3);
+      expect(height).toBeGreaterThanOrEqual(0.8);
+      expect(height).toBeLessThanOrEqual(1.3);
+      expect([0, 1, 2, 3]).toContain(turns);
+      expect(lum).toBeGreaterThanOrEqual(0.86);
+      expect(lum).toBeLessThanOrEqual(1.06);
+      heights.add(height);
+    }
+    expect(heights.size).toBeGreaterThan(5);
+    for (let k = 0; k < snap.rubbleCount; k++) {
+      const [turns, lum] = snap.rubbleVariants.subarray(k * 2, k * 2 + 2);
+      expect([0, 1, 2, 3]).toContain(turns);
+      expect(lum).toBeGreaterThanOrEqual(0.86);
+      expect(lum).toBeLessThanOrEqual(1.06);
+    }
+  });
+
   it('scales partial Rubble vertically in proportion to remaining Rubble amount', () => {
     const levelIndex = LEVELS.findIndex((l) => l.id === 'shifting-ground');
     const sim = createSim(LEVELS[levelIndex], withDefaults(LEVELS[levelIndex]), levelSeed(levelIndex));
