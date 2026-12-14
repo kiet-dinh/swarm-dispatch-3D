@@ -8,4 +8,5 @@ coverage/
 .env
 .env.*
 .agents/
+.commandcode/
 skills-lock.json

@@ -340,6 +340,30 @@ describe('AgentMirror3D Read-Only Mirror', () => {
     const echoSnap = mirror.update(echoSim, PALETTE, { dtMs: 16, speed: 1, running: true, viewFleet: null });
     expect(echoSnap.agents.slice(0, echoSnap.count).some((p) => p.plantedBeacon)).toBe(true);
   });
+
+  it('projects scalar animation state without exposing mutable Sim records', () => {
+    const sim = createSim(LEVELS[0], withDefaults(LEVELS[0]), levelSeed(0));
+    const agent = sim.agents.find((a) => a.role === 'hauler')!;
+    agent.state = 'mining';
+    agent.blocked = 5;
+    agent.hurt = 2;
+    agent.worker = true;
+    const mirror = new AgentMirror3D();
+
+    const snap = mirror.update(sim, PALETTE, {
+      dtMs: 16,
+      speed: 1,
+      running: true,
+      viewFleet: null,
+    });
+    const projected = snap.agents.slice(0, snap.count).find((p) => p.id === agent.id)!;
+
+    expect(projected.state).toBe('mining');
+    expect(projected.blocked).toBe(5);
+    expect(projected.hurt).toBe(2);
+    expect(projected.worker).toBe(true);
+    expect(projected).not.toBe(agent);
+  });
 });
 
 describe('FrameThrottle3D speed-tier redraw throttling', () => {
