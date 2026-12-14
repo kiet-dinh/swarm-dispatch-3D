@@ -97,7 +97,7 @@ describe('AgentAnimation3D', () => {
     }
   });
 
-  it('vibrates a mining Hauler rig and lifts its Ore cargo cradle', () => {
+  it('vibrates a mining Hauler rig and lifts its Ore cradle', () => {
     const animator = new AgentAnimation3D();
     animator.update(agentFrame({ role: 'hauler', state: 'seek' }), { speed: 1, running: true });
     const mining = animator.update(
@@ -136,13 +136,16 @@ describe('AgentAnimation3D', () => {
     expect(dump.poses[0].payloadLift).toBeGreaterThan(0.1);
   });
 
-  it('extends a planted Beacon spire and flares the Guard shield', () => {
+  it('deploys a planted Beacon legs and spire and flares the Guard shield', () => {
     const beaconAnimator = new AgentAnimation3D();
-    beaconAnimator.update(agentFrame({ role: 'beacon', state: 'explore' }), { speed: 1, running: true });
+    const mobile = beaconAnimator.update(agentFrame({ role: 'beacon', state: 'explore' }), { speed: 1, running: true });
+    const mobileScaleXZ = mobile.poses[0].bodyScaleXZ;
     const planted = beaconAnimator.update(
       agentFrame({ role: 'beacon', state: 'planted', plantedBeacon: true }, 0.2),
       { speed: 1, running: true },
     );
+    expect(mobileScaleXZ).toBeLessThan(1);
+    expect(planted.poses[0].bodyScaleXZ).toBeGreaterThan(1.1);
     expect(planted.poses[0].rigLift).toBeGreaterThan(0.1);
     expect(planted.poses[0].rigScaleY).toBeGreaterThan(1.5);
 
@@ -206,6 +209,7 @@ describe('AgentAnimation3D', () => {
         bodyLift: 0,
         bodyPitch: 0,
         bodyRoll: 0,
+        bodyScaleXZ: 1,
         rigPitch: 0,
         rigRoll: 0,
         rigYaw: 0,
@@ -236,5 +240,40 @@ describe('AgentAnimation3D', () => {
       );
       expect(paused.poses[0]).toEqual(pausedPose);
     }
+  });
+
+  it('applies static state poses on first sight while paused and preserves frozen poses by Agent ID', () => {
+    const animator = new AgentAnimation3D();
+    // First sight while paused (e.g. toggling 3D -> 3D+ while paused): planted Beacon & loaded Hauler show deployed poses immediately.
+    const firstPaused = animator.update(
+      {
+        agents: [
+          agentFrame({ id: 10, role: 'beacon', state: 'planted', plantedBeacon: true }).agents[0],
+          agentFrame({ id: 20, role: 'hauler', state: 'return', carryingOre: true }).agents[0],
+        ],
+        count: 2,
+        ambientTime: 0,
+        mirrorSize: 2,
+      },
+      { speed: 1, running: false },
+    );
+    expect(firstPaused.poses[0].bodyScaleXZ).toBeGreaterThan(1.1);
+    expect(firstPaused.poses[0].rigScaleY).toBeGreaterThan(1.5);
+    expect(firstPaused.poses[1].payloadLift).toBeGreaterThan(0.1);
+
+    const haulerFrozenPose = { ...firstPaused.poses[1] };
+
+    // Simulating a View Fleet switch while paused where agent 10 is hidden and agent 20 shifts to index 0:
+    // agent 20 must keep its own frozen Hauler pose, not inherit agent 10's Beacon pose at index 0.
+    const filteredPaused = animator.update(
+      {
+        agents: [agentFrame({ id: 20, role: 'hauler', state: 'return', carryingOre: true }).agents[0]],
+        count: 1,
+        ambientTime: 0,
+        mirrorSize: 1,
+      },
+      { speed: 1, running: false },
+    );
+    expect(filteredPaused.poses[0]).toEqual(haulerFrozenPose);
   });
 });

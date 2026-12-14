@@ -1,6 +1,5 @@
 import {
   BoxGeometry,
-  BufferGeometry,
   Color,
   ConeGeometry,
   CylinderGeometry,
@@ -8,6 +7,7 @@ import {
   MeshStandardMaterial,
   OctahedronGeometry,
 } from 'three';
+import type { BufferGeometry } from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Role } from '../sim';
 

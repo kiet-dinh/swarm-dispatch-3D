@@ -4,7 +4,7 @@ import type { Speed } from '../game/frame';
 
 export const MAX_DRAW_MS = 100;
 const TAU = Math.PI * 2;
-const DEFAULT_HAULER_RADIUS = 0.34;
+export const DEFAULT_HAULER_RADIUS = 0.34;
 const BLOCKED_THRESHOLD = 8;
 
 /** Palette tokens required to color 3D Agents, payloads, and ground status rings. */

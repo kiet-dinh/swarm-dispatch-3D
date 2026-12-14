@@ -12,6 +12,7 @@ export interface AgentAnimationPose {
   bodyLift: number;
   bodyPitch: number;
   bodyRoll: number;
+  bodyScaleXZ: number;
   rigPitch: number;
   rigRoll: number;
   rigYaw: number;
@@ -27,26 +28,11 @@ export interface AgentAnimationFrame {
   count: number;
 }
 
-function neutralPose(): AgentAnimationPose {
-  return {
-    bodyLift: 0,
-    bodyPitch: 0,
-    bodyRoll: 0,
-    rigPitch: 0,
-    rigRoll: 0,
-    rigYaw: 0,
-    rigLift: 0,
-    rigScaleY: 1,
-    payloadLift: 0,
-    shieldFlare: 0,
-    flash: 0,
-  };
-}
-
 function resetPose(pose: AgentAnimationPose): void {
   pose.bodyLift = 0;
   pose.bodyPitch = 0;
   pose.bodyRoll = 0;
+  pose.bodyScaleXZ = 1;
   pose.rigPitch = 0;
   pose.rigRoll = 0;
   pose.rigYaw = 0;
@@ -57,6 +43,27 @@ function resetPose(pose: AgentAnimationPose): void {
   pose.flash = 0;
 }
 
+function copyPose(dst: AgentAnimationPose, src: AgentAnimationPose): void {
+  dst.bodyLift = src.bodyLift;
+  dst.bodyPitch = src.bodyPitch;
+  dst.bodyRoll = src.bodyRoll;
+  dst.bodyScaleXZ = src.bodyScaleXZ;
+  dst.rigPitch = src.rigPitch;
+  dst.rigRoll = src.rigRoll;
+  dst.rigYaw = src.rigYaw;
+  dst.rigLift = src.rigLift;
+  dst.rigScaleY = src.rigScaleY;
+  dst.payloadLift = src.payloadLift;
+  dst.shieldFlare = src.shieldFlare;
+  dst.flash = src.flash;
+}
+
+function neutralPose(): AgentAnimationPose {
+  const pose = {} as AgentAnimationPose;
+  resetPose(pose);
+  return pose;
+}
+
 interface AnimationEntry {
   x: number;
   z: number;
@@ -64,6 +71,30 @@ interface AnimationEntry {
   role: Role;
   ambientTime: number;
   flash: number;
+  pose: AgentAnimationPose;
+}
+
+function applyStaticStatePose(pose: AgentAnimationPose, agent: AgentFrameSnapshot['agents'][number]): void {
+  if (agent.role === 'hauler' && agent.carryingOre) {
+    pose.payloadLift = 0.22;
+  }
+  if (agent.role === 'digger') {
+    if (agent.carryingRubble) pose.payloadLift = 0.2;
+    if (agent.state === 'dump') pose.rigPitch = -0.48;
+  }
+  if (agent.role === 'beacon') {
+    if (agent.plantedBeacon) {
+      pose.bodyScaleXZ = 1.24;
+      pose.bodyLift -= 0.05;
+      pose.rigLift = 0.18;
+      pose.rigScaleY = 1.8;
+    } else {
+      pose.bodyScaleXZ = 0.86;
+    }
+  }
+  if (agent.hurt > 0) {
+    pose.bodyPitch -= 0.16;
+  }
 }
 
 /** Read-only procedural pose projection for Diorama 3D mechs. */
@@ -88,7 +119,10 @@ export class AgentAnimation3D {
       this.activeIds.add(agent.id);
       const entry = this.entries.get(agent.id);
       if (!entry) {
-        resetPose(pose);
+        const initial = neutralPose();
+        if (!isSnappedSpeed(options.speed)) {
+          applyStaticStatePose(initial, agent);
+        }
         this.entries.set(agent.id, {
           x: agent.wx,
           z: agent.wz,
@@ -96,10 +130,15 @@ export class AgentAnimation3D {
           role: agent.role,
           ambientTime: snapshot.ambientTime,
           flash: 0,
+          pose: initial,
         });
+        copyPose(pose, initial);
         continue;
       }
-      if (!options.running) continue;
+      if (!options.running) {
+        copyPose(pose, entry.pose);
+        continue;
+      }
       if (isSnappedSpeed(options.speed)) {
         entry.x = agent.wx;
         entry.z = agent.wz;
@@ -107,7 +146,8 @@ export class AgentAnimation3D {
         entry.role = agent.role;
         entry.ambientTime = snapshot.ambientTime;
         entry.flash = 0;
-        resetPose(pose);
+        resetPose(entry.pose);
+        copyPose(pose, entry.pose);
         continue;
       }
       const elapsed = Math.max(0, snapshot.ambientTime - entry.ambientTime);
@@ -147,9 +187,15 @@ export class AgentAnimation3D {
           pose.rigPitch = -0.48;
         }
       }
-      if (agent.role === 'beacon' && agent.plantedBeacon) {
-        pose.rigLift = 0.18;
-        pose.rigScaleY = 1.8;
+      if (agent.role === 'beacon') {
+        if (agent.plantedBeacon) {
+          pose.bodyScaleXZ = 1.24;
+          pose.bodyLift -= 0.05;
+          pose.rigLift = 0.18;
+          pose.rigScaleY = 1.8;
+        } else {
+          pose.bodyScaleXZ = 0.86;
+        }
       }
       if (agent.role === 'guard') {
         pose.shieldFlare = Math.abs(Math.sin(snapshot.ambientTime * Math.PI * 4 + agent.id));
@@ -162,6 +208,7 @@ export class AgentAnimation3D {
         pose.bodyPitch -= 0.16;
       }
       pose.flash = entry.flash;
+      copyPose(entry.pose, pose);
       entry.role = agent.role;
       entry.ambientTime = snapshot.ambientTime;
     }

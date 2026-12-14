@@ -48,7 +48,7 @@ import type { Speed } from '../game/frame';
 import type { Camera } from '../render/camera';
 import { readPalette } from '../render/drawMap';
 import type { Palette } from '../render/drawMap';
-import { AgentMirror3D, FrameThrottle3D } from './agentMirror';
+import { AgentMirror3D, DEFAULT_HAULER_RADIUS, FrameThrottle3D } from './agentMirror';
 import type { AgentFrameSnapshot } from './agentMirror';
 import { AgentAnimation3D } from './agentAnimation';
 import type { AgentAnimationFrame } from './agentAnimation';
@@ -911,7 +911,6 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const scratchRigScale = new Vector3();
   const scratchRigMat = new Matrix4();
   const scratchChassisMat = new Matrix4();
-  const DEFAULT_HAULER_RADIUS = 0.34;
 
   const writeOrientedAgent = (mesh: InstancedMesh, idx: number, wx: number, wz: number, yaw: number) => {
     scratchPos.set(wx, 0, wz);
@@ -948,12 +947,12 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
         if (pose.flash > 0) {
           scratchColor.lerp(flashColor, pose.flash * 0.55);
         }
-        const geneScale = p.role === 'hauler' ? p.radiusScale / DEFAULT_HAULER_RADIUS : 1;
+        const xzScale = (p.role === 'hauler' ? p.radiusScale / DEFAULT_HAULER_RADIUS : 1) * pose.bodyScaleXZ;
         // +X is forward in roleGeometries: yaw around Y, roll around X, pitch around Z.
         scratchPos.set(p.wx, pose.bodyLift, p.wz);
         scratchEuler.set(pose.bodyRoll, p.yaw, pose.bodyPitch, 'YXZ');
         scratchQuat.setFromEuler(scratchEuler);
-        scratchScale.set(geneScale, 1, geneScale);
+        scratchScale.set(xzScale, 1, xzScale);
         scratchChassisMat.compose(scratchPos, scratchQuat, scratchScale);
 
         const pivot = mechGeometries[p.role].pivot;
