@@ -96,6 +96,7 @@ import {
   computeSelectionOverlay,
   findProjectedAgent,
   isClickGesture,
+  isPanDrag,
   pickAgentHybrid,
 } from './interaction';
 import type { FollowMode } from './interaction';
@@ -2179,10 +2180,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   };
 
   const activePointers = new Set<number>();
-  let clickPointerId: number | null = null;
+  let downPointerId: number | null = null;
   let downX = 0;
   let downY = 0;
   let pointerDragged = false;
+  let downCanPick = false;
   let downIsPan = false;
 
   let hovering = false;
@@ -2266,7 +2268,9 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const onPointerDownCapture = (e: PointerEvent) => {
     activePointers.add(e.pointerId);
     const s = simRef.current;
-    if (e.button === 0 && activePointers.size === 1 && s) {
+    const isFirst = activePointers.size === 1;
+    const isPrimary = isFirst && e.button === 0;
+    if (isPrimary && s) {
       const rect = dom.getBoundingClientRect();
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
@@ -2276,21 +2280,24 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
         e.stopPropagation();
         e.preventDefault();
         activePointers.delete(e.pointerId);
-        clickPointerId = null;
+        downPointerId = null;
         moveCamera(applyMinimapJump(pose, hit, size.w, size.h, s.grid));
         onCancelFollow();
         return;
       }
-      clickPointerId = e.pointerId;
+    }
+    if (isFirst) {
+      downPointerId = e.pointerId;
       downX = e.clientX;
       downY = e.clientY;
       pointerDragged = false;
-      downIsPan = !e.shiftKey && !e.ctrlKey && !e.metaKey;
+      downCanPick = isPrimary;
+      downIsPan = isPanDrag(e);
     } else {
       pointerDragged = true;
       downIsPan = false;
-      rig.takeOver();
     }
+    if (!isPrimary) rig.takeOver();
   };
 
   const onPointerMove = (e: PointerEvent) => {
@@ -2300,7 +2307,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       hoverX = e.clientX;
       hoverY = e.clientY;
     }
-    if (e.pointerId !== clickPointerId || pointerDragged) return;
+    if (e.pointerId !== downPointerId || pointerDragged) return;
     if (!isClickGesture(e.clientX - downX, e.clientY - downY)) {
       pointerDragged = true;
       rig.takeOver();
@@ -2314,11 +2321,12 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     activePointers.delete(e.pointerId);
     const wasClick =
       e.type === 'pointerup' &&
-      e.pointerId === clickPointerId &&
+      e.pointerId === downPointerId &&
+      downCanPick &&
       !pointerDragged &&
       activePointers.size === 0;
-    if (e.pointerId === clickPointerId) {
-      clickPointerId = null;
+    if (e.pointerId === downPointerId) {
+      downPointerId = null;
     }
     if (wasClick) {
       pickAtClientPoint(e.clientX, e.clientY);

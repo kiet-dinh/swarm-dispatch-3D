@@ -11,6 +11,7 @@ import {
   computeSelectionOverlay,
   followDistance3d,
   isClickGesture,
+  isPanDrag,
   pickAgentHybrid,
   pickRadiusCells,
   resolveCameraMode,
@@ -153,6 +154,25 @@ describe('hybrid click-to-select picking', () => {
     expect(isClickGesture(2, 3)).toBe(true); // hypot = 3.605 < 4
     expect(isClickGesture(4, 0)).toBe(false);
     expect(isClickGesture(3, 3)).toBe(false); // hypot = 4.24 >= 4
+  });
+});
+
+describe('which drags pan', () => {
+  const plain = { shiftKey: false, ctrlKey: false, metaKey: false };
+
+  it('pans on a plain left-drag and orbits on a plain right-drag', () => {
+    expect(isPanDrag({ ...plain, button: 0 })).toBe(true);
+    expect(isPanDrag({ ...plain, button: 2 })).toBe(false);
+  });
+
+  it.each(['shiftKey', 'ctrlKey', 'metaKey'] as const)('swaps the two while %s is held', (key) => {
+    expect(isPanDrag({ ...plain, button: 0, [key]: true })).toBe(false);
+    expect(isPanDrag({ ...plain, button: 2, [key]: true })).toBe(true);
+  });
+
+  it('never pans on a middle-drag, which zooms', () => {
+    expect(isPanDrag({ ...plain, button: 1 })).toBe(false);
+    expect(isPanDrag({ ...plain, button: 1, shiftKey: true })).toBe(false);
   });
 });
 

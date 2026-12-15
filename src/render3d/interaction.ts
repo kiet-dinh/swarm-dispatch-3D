@@ -88,6 +88,15 @@ export function isClickGesture(dx: number, dy: number): boolean {
   return Math.hypot(dx, dy) < CLICK_DRAG_PX;
 }
 
+/**
+ * Returns true when a drag begun by this press pans the map, rather than orbiting or zooming. Left pans and right
+ * orbits, and `OrbitControls` swaps the two while Shift, Ctrl or Cmd is held.
+ */
+export function isPanDrag(e: Pick<PointerEvent, 'button' | 'shiftKey' | 'ctrlKey' | 'metaKey'>): boolean {
+  const swapped = e.shiftKey || e.ctrlKey || e.metaKey;
+  return e.button === (swapped ? 2 : 0);
+}
+
 /** 2D-parity generous cell hit radius for ground-plane fallback picking. */
 export function pickRadiusCells(cellPx: number): number {
   return Math.max(1.6, 10 / Math.max(cellPx, 1e-6));
