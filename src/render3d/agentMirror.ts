@@ -294,30 +294,31 @@ export class AgentMirror3D {
 
 export interface FrameThrottleState {
   nowMs: number;
+  speed: Speed;
   sim: Sim;
   viewFleet: number | null;
   selectedId: number | null;
 }
 
 export interface FrameThrottleCheck extends FrameThrottleState {
-  speed: Speed;
   running: boolean;
   cameraDirty: boolean;
 }
 
 /**
  * Redraw throttle for the 3D loop: at 64x and Max (while running), limits redraws to MAX_DRAW_MS
- * unless the camera, selection, View Fleet, or Sim identity changed.
+ * unless the camera, selection, View Fleet, or Sim identity changed, or the last draw was at 1x-16x.
  */
 export class FrameThrottle3D {
   private lastDrawAt = -Infinity;
+  private lastSnapped = false;
   private lastSim: Sim | null = null;
   private lastViewFleet: number | null = null;
   private lastSelectedId: number | null = null;
 
   shouldDraw(check: FrameThrottleCheck): boolean {
     if (!check.running || !isSnappedSpeed(check.speed)) return true;
-    if (check.cameraDirty) return true;
+    if (check.cameraDirty || !this.lastSnapped) return true;
     if (
       check.sim !== this.lastSim ||
       check.viewFleet !== this.lastViewFleet ||
@@ -330,6 +331,7 @@ export class FrameThrottle3D {
 
   markDrawn(state: FrameThrottleState): void {
     this.lastDrawAt = state.nowMs;
+    this.lastSnapped = isSnappedSpeed(state.speed);
     this.lastSim = state.sim;
     this.lastViewFleet = state.viewFleet;
     this.lastSelectedId = state.selectedId;

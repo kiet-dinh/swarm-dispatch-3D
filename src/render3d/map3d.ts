@@ -13,8 +13,10 @@ import {
   Euler,
   ExtrudeGeometry,
   Float32BufferAttribute,
+  FogExp2,
   Group,
   HemisphereLight,
+  InstancedBufferAttribute,
   InstancedMesh,
   LineBasicMaterial,
   LineDashedMaterial,
@@ -55,6 +57,8 @@ import { AgentMirror3D, DEFAULT_HAULER_RADIUS, FrameThrottle3D } from './agentMi
 import type { AgentFrameSnapshot } from './agentMirror';
 import { AgentAnimation3D } from './agentAnimation';
 import type { AgentAnimationFrame } from './agentAnimation';
+import { CosmeticPhysics3D, MOTE_CAPACITY, ORE_SPARK, SOLID_CAPACITY, WIND_STREAK } from './cosmeticPhysics';
+import type { CosmeticPhysicsFrame } from './cosmeticPhysics';
 import { createMechGeometries, createMechMaterial } from './roleGeometries';
 import { GLOW_LUMINANCE, SelectiveBloom, createBloomPipelineFactory, fadingGlowGain, glowGain } from './bloomComposer';
 import {
@@ -64,9 +68,11 @@ import {
   STROBE_Y,
   createBasaltColumnGeometry,
   createBaseStationGeometries,
+  createChunkGeometry,
   createContactShadowGeometry,
   createCrystalShardGeometry,
   createHeadlampConeGeometry,
+  createMoteGeometry,
   createRubbleMoundGeometry,
   createSurfaceMaps,
 } from './proceduralMaterials';
@@ -141,6 +147,15 @@ export interface Map3DHandle {
 const ROCK_HEIGHT = 0.85;
 /** Ore crystal emissive intensity, before Selective Bloom lifts a cluster's core shard to HDR. */
 const CRYSTAL_EMISSIVE = 0.55;
+/** Emissive share of rock chunks and Ore sparks, before Selective Bloom lifts the sparks to HDR. */
+const CHUNK_EMISSIVE = 0.4;
+const WIND_COLOR = '#c79a68';
+/** Storm amber, kept dark: in linear light a brighter fog washes out the mechs and the edge of seen ground. */
+const STORM_COLOR = '#6b4726';
+/** Storm fog at its height, as density times camera distance, so the tint is as subtle at every zoom. */
+const STORM_FOG = 0.45;
+const STORM_SKY = 0.22;
+const WIND_WIDTH = 0.06;
 const RUBBLE_HEIGHT = 0.65;
 const FOG_Y = 0.02;
 const WEAR_Y = 0.004;
@@ -174,6 +189,8 @@ class DynamicLinePool {
 
   constructor(scene: Scene, material: LineBasicMaterial | LineDashedMaterial, dashed: boolean, useVertexColors: boolean) {
     this.material = material;
+    // Signals, outlines and selection keep their palette colours through the storm.
+    this.material.fog = false;
     this.dashed = dashed;
     this.useVertexColors = useVertexColors;
     this.line = new LineSegments(this.geo, this.material);
@@ -381,6 +398,7 @@ function createPingRingMaterial(): MeshBasicMaterial {
     blending: AdditiveBlending,
     depthWrite: false,
     side: DoubleSide,
+    fog: false,
   });
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.ringWidth = { value: PING_RING_WIDTH };
@@ -393,6 +411,25 @@ function createPingRingMaterial(): MeshBasicMaterial {
       );
   };
   mat.customProgramCacheKey = () => 'ping-ring-v1';
+  return mat;
+}
+
+/** Soft particles: unlit discs whose opacity follows a per-instance `fade`, which instance colours cannot carry. */
+function createMoteMaterial(): MeshBasicMaterial {
+  const mat = new MeshBasicMaterial({
+    color: 0xffffff,
+    vertexColors: true,
+    transparent: true,
+    depthWrite: false,
+    side: DoubleSide,
+    fog: false,
+  });
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float fade;')
+      .replace('#include <color_vertex>', '#include <color_vertex>\nvColor.a *= fade;');
+  };
+  mat.customProgramCacheKey = () => 'diorama-mote-v1';
   return mat;
 }
 
@@ -525,8 +562,13 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   dioramaAgents.visible = currentStyle === 'diorama';
   scene.add(tacticalAgents, dioramaAgents);
   let palette: Palette = readPalette(container);
+  const bgBase = new Color(palette.bg);
   const bgColor = new Color(palette.bg);
   scene.background = bgColor;
+  const stormColor = new Color(STORM_COLOR);
+  const windColor = new Color(WIND_COLOR);
+  // On in Diorama 3D from the start, at no density, so the storm's arrival never recompiles a shader mid-run.
+  const stormFog = new FogExp2(STORM_COLOR, 0);
 
   const hudOverlay = new HudOverlay2D(container);
   tracker.add(() => hudOverlay.dispose());
@@ -699,6 +741,9 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     frames: DynamicInstancedPool;
     fills: DynamicInstancedPool;
     strobes: DynamicInstancedPool;
+    solids: InstancedMesh;
+    motes: InstancedMesh;
+    moteFade: InstancedBufferAttribute;
   }
   let dio: DioramaAssets | null = null;
   let dioRockMesh: InstancedMesh | null = null;
@@ -818,9 +863,29 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     const strobes = new DynamicInstancedPool(dioramaWorld, station.strobe, strobeMat, 4, false);
     for (const pool of [crystals, frames, fills, strobes]) tracker.add(() => pool.dispose());
 
+    // Cosmetic Physics particles: two fixed pools, two draw calls.
+    const chunkMat = new MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.9,
+      metalness: 0.03,
+      flatShading: true,
+      emissive: 0xffffff,
+      emissiveIntensity: CHUNK_EMISSIVE,
+    });
+    emissiveFollowsColor(chunkMat, 'diorama-chunk-v1');
+    const moteMat = createMoteMaterial();
+    const chunkGeo = createChunkGeometry();
+    const moteGeo = createMoteGeometry();
+    const moteFade = new InstancedBufferAttribute(new Float32Array(MOTE_CAPACITY), 1);
+    moteGeo.setAttribute('fade', moteFade);
+    const solids = createInstancedMesh(chunkGeo, chunkMat, SOLID_CAPACITY, false, dioramaWorld);
+    const motes = createInstancedMesh(moteGeo, moteMat, MOTE_CAPACITY, false, dioramaWorld);
+    for (const item of [chunkGeo, moteGeo, chunkMat, moteMat, solids, motes]) tracker.add(() => item.dispose());
+
     dio = {
       ground, groundMat: dioGroundMat, groundMaps, rockMat, rubbleMat, crystalMat, rockGeo, rubbleGeo,
-      crystals, frames, fills, strobes,
+      crystals, frames, fills, strobes, solids, motes, moteFade,
     };
     return dio;
   };
@@ -852,9 +917,17 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     }
   };
 
+  /** Tint the sky and the distance toward storm amber. Tactical 3D always passes 0. */
+  const applyStorm = (storm: number, cameraDistance: number) => {
+    stormFog.density = (storm * STORM_FOG) / cameraDistance;
+    bgColor.copy(bgBase).lerp(stormColor, storm * STORM_SKY);
+  };
+
   const refreshWorldStyle = () => {
     tacticalWorld.visible = currentStyle === 'tactical';
     dioramaWorld.visible = currentStyle === 'diorama';
+    scene.fog = currentStyle === 'diorama' ? stormFog : null;
+    applyStorm(0, 1);
     applyLighting();
   };
 
@@ -886,6 +959,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     vertexColors: true,
     transparent: true,
     depthWrite: false,
+    fog: false,
   });
   const headlampGeo = createHeadlampConeGeometry();
   const headlampMat = new MeshBasicMaterial({
@@ -896,16 +970,17 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     blending: AdditiveBlending,
     depthWrite: false,
     side: DoubleSide,
+    fog: false,
   });
   tracker.add(() => contactShadowGeo.dispose());
   tracker.add(() => contactShadowMat.dispose());
   tracker.add(() => headlampGeo.dispose());
   tracker.add(() => headlampMat.dispose());
-  const beaconHaloMat = new MeshBasicMaterial({ color: 0xffffff });
+  const beaconHaloMat = new MeshBasicMaterial({ color: 0xffffff, fog: false });
   const orePayloadMat = new MeshStandardMaterial({ color: palette.ore, roughness: 0.35, metalness: 0.25 });
   const rubblePayloadMat = new MeshStandardMaterial({ color: palette.rubble, roughness: 0.92, metalness: 0.04 });
-  const fleetRingMat = new MeshBasicMaterial({ color: palette.fleetB, side: DoubleSide });
-  const blockedRingMat = new MeshBasicMaterial({ color: palette.danger, side: DoubleSide });
+  const fleetRingMat = new MeshBasicMaterial({ color: palette.fleetB, side: DoubleSide, fog: false });
+  const blockedRingMat = new MeshBasicMaterial({ color: palette.danger, side: DoubleSide, fog: false });
 
   for (const geo of [
     scoutGeo, haulerGeo, diggerGeo, beaconGeo, guardGeo,
@@ -991,7 +1066,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   };
   tracker.add(disposeAgentPools);
 
-  const createAgentInstancedMesh = (
+  const createInstancedMesh = (
     geo: BufferGeometry,
     mat: MeshStandardMaterial | MeshBasicMaterial,
     capacity: number,
@@ -1013,20 +1088,20 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     agentPoolCapacity = Math.max(128, Math.ceil(needed * 1.5));
 
     agentPools = {
-      scout: createAgentInstancedMesh(scoutGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
-      hauler: createAgentInstancedMesh(haulerGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
-      digger: createAgentInstancedMesh(diggerGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
-      beacon: createAgentInstancedMesh(beaconGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
-      guard: createAgentInstancedMesh(guardGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
-      orePayload: createAgentInstancedMesh(orePayloadGeo, orePayloadMat, agentPoolCapacity, true),
-      rubblePayload: createAgentInstancedMesh(rubblePayloadGeo, rubblePayloadMat, agentPoolCapacity, true),
-      beaconHalo: createAgentInstancedMesh(beaconHaloGeo, beaconHaloMat, agentPoolCapacity, false),
-      fleetRing: createAgentInstancedMesh(fleetRingGeo, fleetRingMat, agentPoolCapacity, false),
-      blockedRing: createAgentInstancedMesh(blockedRingGeo, blockedRingMat, agentPoolCapacity, false),
+      scout: createInstancedMesh(scoutGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
+      hauler: createInstancedMesh(haulerGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
+      digger: createInstancedMesh(diggerGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
+      beacon: createInstancedMesh(beaconGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
+      guard: createInstancedMesh(guardGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
+      orePayload: createInstancedMesh(orePayloadGeo, orePayloadMat, agentPoolCapacity, true),
+      rubblePayload: createInstancedMesh(rubblePayloadGeo, rubblePayloadMat, agentPoolCapacity, true),
+      beaconHalo: createInstancedMesh(beaconHaloGeo, beaconHaloMat, agentPoolCapacity, false),
+      fleetRing: createInstancedMesh(fleetRingGeo, fleetRingMat, agentPoolCapacity, false),
+      blockedRing: createInstancedMesh(blockedRingGeo, blockedRingMat, agentPoolCapacity, false),
     };
     const mechPool = (role: Role): DioramaRolePool => ({
-      chassis: createAgentInstancedMesh(mechGeometries[role].chassis, mechMat, agentPoolCapacity, true, dioramaAgents),
-      rig: createAgentInstancedMesh(mechGeometries[role].rig, mechMat, agentPoolCapacity, true, dioramaAgents),
+      chassis: createInstancedMesh(mechGeometries[role].chassis, mechMat, agentPoolCapacity, true, dioramaAgents),
+      rig: createInstancedMesh(mechGeometries[role].rig, mechMat, agentPoolCapacity, true, dioramaAgents),
     });
     dioramaPools = {
       scout: mechPool('scout'),
@@ -1036,8 +1111,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       guard: mechPool('guard'),
     };
     dioramaExtras = {
-      contactShadow: createAgentInstancedMesh(contactShadowGeo, contactShadowMat, agentPoolCapacity, false, dioramaAgents),
-      headlamp: createAgentInstancedMesh(headlampGeo, headlampMat, agentPoolCapacity, false, dioramaAgents),
+      contactShadow: createInstancedMesh(contactShadowGeo, contactShadowMat, agentPoolCapacity, false, dioramaAgents),
+      headlamp: createInstancedMesh(headlampGeo, headlampMat, agentPoolCapacity, false, dioramaAgents),
     };
     scoutIds = new Int32Array(agentPoolCapacity);
     haulerIds = new Int32Array(agentPoolCapacity);
@@ -1059,6 +1134,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     blending: CustomBlending,
     blendEquation: MaxEquation,
     depthWrite: false,
+    fog: false,
   });
   const wearGeo = new PlaneGeometry(1, 1);
   wearGeo.rotateX(-Math.PI / 2);
@@ -1245,6 +1321,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const fleetBColor = new Color(palette.fleetB);
   const dangerColor = new Color(palette.danger);
   const flashColor = new Color(0xffffff);
+  const goldColor = new Color('#ffd76a');
+  const sparkColor = new Color();
+  const setSparkColor = (ore: string) => sparkColor.set(ore).lerp(goldColor, 0.45);
+  const scratchAlong = new Vector3();
+  const scratchAcross = new Vector3();
   const scratchEuler = new Euler(0, 0, 0, 'YXZ');
   const scratchRigPos = new Vector3();
   const scratchRigQuat = new Quaternion();
@@ -1261,7 +1342,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     mesh.setColorAt(idx, scratchColor);
   };
 
-  const applyAgentSnapshot = (snap: AgentFrameSnapshot, animFrame: AgentAnimationFrame | null) => {
+  const applyAgentSnapshot = (
+    snap: AgentFrameSnapshot,
+    animFrame: AgentAnimationFrame | null,
+    physics: CosmeticPhysicsFrame | null,
+  ) => {
     const pools = ensureAgentPools(snap.count);
 
     let scoutCount = 0;
@@ -1291,8 +1376,15 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
         }
         const xzScale = (p.role === 'hauler' ? p.radiusScale / DEFAULT_HAULER_RADIUS : 1) * pose.bodyScaleXZ;
         // +X is forward in roleGeometries: yaw around Y, roll around X, pitch around Z.
-        scratchPos.set(p.wx, pose.bodyLift, p.wz);
-        scratchEuler.set(pose.bodyRoll, p.yaw, pose.bodyPitch, 'YXZ');
+        const lean = physics?.suspension;
+        const bodyLift = pose.bodyLift + (lean ? lean[i * 3 + 2] : 0);
+        scratchPos.set(p.wx, bodyLift, p.wz);
+        scratchEuler.set(
+          pose.bodyRoll + (lean ? lean[i * 3 + 1] : 0),
+          p.yaw,
+          pose.bodyPitch + (lean ? lean[i * 3] : 0),
+          'YXZ',
+        );
         scratchQuat.setFromEuler(scratchEuler);
         scratchScale.set(xzScale, 1, xzScale);
         scratchChassisMat.compose(scratchPos, scratchQuat, scratchScale);
@@ -1360,14 +1452,14 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
         }
 
         if (p.carryingOre) {
-          scratchPos.set(p.wx, 0.66 + pose.payloadLift + pose.bodyLift, p.wz);
+          scratchPos.set(p.wx, 0.66 + pose.payloadLift + bodyLift, p.wz);
           scratchScale.set(1, 1, 1);
           scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
           pools.orePayload.setMatrixAt(oreCount++, scratchMat);
         }
 
         if (p.carryingRubble) {
-          scratchPos.set(p.wx, 0.62 + pose.payloadLift + pose.bodyLift, p.wz);
+          scratchPos.set(p.wx, 0.62 + pose.payloadLift + bodyLift, p.wz);
           scratchQuat.setFromAxisAngle(scratchUp, p.yaw);
           scratchScale.set(1, 1, 1);
           scratchMat.compose(scratchPos, scratchQuat, scratchScale);
@@ -1777,7 +1869,59 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     }
   };
 
+  /** Cosmetic Physics particles: one instance for each live one. Frozen particles are redrawn where they hang. */
+  const applyParticles = (assets: DioramaAssets, { solids, motes }: CosmeticPhysicsFrame) => {
+    scratchGlow.copy(sparkColor).multiplyScalar(CHUNK_EMISSIVE);
+    const sparkGain = glowOn ? glowGain(scratchGlow) : 1;
+    let n = 0;
+    for (let i = 0; i < solids.capacity; i++) {
+      if (solids.life[i] <= 0) continue;
+      // Shrinks away over the last third of its life.
+      const size = solids.size[i] * Math.min(1, (3 * solids.life[i]) / solids.maxLife[i]);
+      scratchPos.set(solids.x[i], solids.y[i] + size * 0.5, solids.z[i]);
+      scratchEuler.set(solids.angle[i], i, solids.angle[i] * 0.6, 'YXZ');
+      scratchQuat.setFromEuler(scratchEuler);
+      scratchScale.set(size, size, size);
+      scratchMat.compose(scratchPos, scratchQuat, scratchScale);
+      assets.solids.setMatrixAt(n, scratchMat);
+      if (solids.kind[i] === ORE_SPARK) scratchColor.copy(sparkColor).multiplyScalar(sparkGain);
+      else scratchColor.copy(assets.rubbleMat.color);
+      assets.solids.setColorAt(n, scratchColor);
+      n++;
+    }
+    finalizeInstancedMesh(assets.solids, n, true);
+
+    n = 0;
+    for (let i = 0; i < motes.capacity; i++) {
+      if (motes.life[i] <= 0) continue;
+      const left = motes.life[i] / motes.maxLife[i];
+      scratchPos.set(motes.x[i], motes.y[i], motes.z[i]);
+      if (motes.kind[i] === WIND_STREAK) {
+        // Long axis down the wind, face turned to the camera.
+        scratchAlong.set(motes.vx[i], motes.vy[i], motes.vz[i]).normalize();
+        scratchOffset.subVectors(camera.position, scratchPos);
+        scratchAcross.crossVectors(scratchOffset, scratchAlong).normalize();
+        scratchOffset.crossVectors(scratchAlong, scratchAcross);
+        scratchMat.makeBasis(scratchAlong, scratchAcross, scratchOffset);
+        scratchMat.scale(scratchScale.set(motes.size[i], WIND_WIDTH, 1)).setPosition(scratchPos);
+        scratchColor.copy(windColor);
+        assets.moteFade.setX(n, 0.55 * Math.min(1, 4 * left, 4 * (1 - left)));
+      } else {
+        const size = motes.size[i] * (1.6 - 0.6 * left);
+        scratchMat.compose(scratchPos, camera.quaternion, scratchScale.set(size, size, size));
+        scratchColor.copy(assets.rubbleMat.color).lerp(flashColor, 0.2);
+        assets.moteFade.setX(n, 0.5 * left);
+      }
+      assets.motes.setMatrixAt(n, scratchMat);
+      assets.motes.setColorAt(n, scratchColor);
+      n++;
+    }
+    finalizeInstancedMesh(assets.motes, n, true);
+    if (n > 0) assets.moteFade.needsUpdate = true;
+  };
+
   const applyPaletteColors = (p: Palette) => {
+    bgBase.set(p.bg);
     bgColor.set(p.bg);
     hemiLight.groundColor.set(p.bg);
     groundMat.color.set(p.ground);
@@ -1804,6 +1948,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     trailColor.set(p.trail);
     fleetBColor.set(p.fleetB);
     dangerColor.set(p.danger);
+    setSparkColor(p.ore);
     if (dio) {
       dio.groundMat.color.set(p.ground);
       dio.rockMat.color.set(p.rock);
@@ -2182,6 +2327,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const terrainCache = new TerrainCache3D();
   const agentMirror = new AgentMirror3D();
   const agentAnimation = new AgentAnimation3D();
+  const cosmeticPhysics = new CosmeticPhysics3D();
   const worldLayers = new WorldLayers3D();
   const throttle = new FrameThrottle3D();
   let lastSim: Sim | null = sim0;
@@ -2294,14 +2440,21 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     accumulatedDtMs = 0;
     setGlow();
     const animFrame = currentStyle === 'diorama' ? agentAnimation.update(agentSnap, { speed, running }) : null;
-    applyAgentSnapshot(agentSnap, animFrame);
+    const physics = currentStyle === 'diorama'
+      ? cosmeticPhysics.update(s, agentSnap, { dtMs: frameDtMs, speed, running, viewFleet: vf })
+      : null;
+    applyAgentSnapshot(agentSnap, animFrame, physics);
+    if (physics && dio) {
+      applyStorm(physics.storm, currentPose.distance);
+      applyParticles(dio, physics);
+    }
     applyWorldLayersSnapshot(worldSnap);
     applySelectionOverlay(s, agentSnap, selId, cellPx);
     billboardLabels.update(s, palette, vf, cellPx);
 
     bloom.render();
     hudOverlay.render(s, currentPose, currentZoom, vf, palette, size.w, size.h);
-    throttle.markDrawn({ nowMs: now, sim: s, viewFleet: vf, selectedId: selId });
+    throttle.markDrawn({ nowMs: now, speed, sim: s, viewFleet: vf, selectedId: selId });
     cameraDirty = false;
   };
 
@@ -2329,13 +2482,14 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const initialAnim = currentStyle === 'diorama'
     ? agentAnimation.update(initialAgents, { speed: speedRef.current, running: runningRef.current })
     : null;
-  applyAgentSnapshot(initialAgents, initialAnim);
+  // Cosmetic Physics starts with the first animated frame.
+  applyAgentSnapshot(initialAgents, initialAnim, null);
   applyWorldLayersSnapshot(initialWorld);
   applySelectionOverlay(sim0, initialAgents, selectedIdRef.current, initialCellPx);
   billboardLabels.update(sim0, palette, viewFleetRef.current, initialCellPx);
   bloom.render();
   hudOverlay.render(sim0, initialPose, initialZoom, viewFleetRef.current, palette, size.w, size.h);
-  throttle.markDrawn({ nowMs: performance.now(), sim: sim0, viewFleet: viewFleetRef.current, selectedId: selectedIdRef.current });
+  throttle.markDrawn({ nowMs: performance.now(), speed: speedRef.current, sim: sim0, viewFleet: viewFleetRef.current, selectedId: selectedIdRef.current });
   raf = requestAnimationFrame(frame);
   tracker.add(() => cancelAnimationFrame(raf));
 
@@ -2352,6 +2506,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       refreshAgentStyle();
       refreshWorldStyle();
       bloom.setStyle(style);
+      cosmeticPhysics.reset();
       // Diorama terrain is only kept current while shown: rebuild it on the next frame.
       if (style === 'diorama') terrainCache.reset();
       cameraDirty = true;
