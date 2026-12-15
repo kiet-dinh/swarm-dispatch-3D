@@ -8,7 +8,7 @@ import {
   stepFollowCamera3d,
 } from './interaction';
 import type { FollowMode } from './interaction';
-import { clampWithCloseLimit, distanceBounds3d } from './sceneController';
+import { clampWithCloseLimit, distanceBoundsFrom3d } from './sceneController';
 import type { Camera3DPose, GridSize } from './sceneController';
 
 /** How near a followed distance gets to its resting one before it counts as settled, in cells. */
@@ -84,16 +84,16 @@ export class CameraRig3D {
    * the distance they are at and can only move out from there, so the view never jumps.
    */
   closestDistance(distance: number, view: RigView): number {
-    const { minDistance } = distanceBounds3d(view.width, view.height, view.grid);
-    return Math.min(minDistance, this.mode === 'chase' ? CHASE_DISTANCE : distance);
+    const from = this.mode === 'chase' ? CHASE_DISTANCE : distance;
+    return distanceBoundsFrom3d(from, view.width, view.height, view.grid).minDistance;
   }
 
   /** A zoom button. Returns the new pose, or null when it only changed where a glide is heading. */
   zoomBy(pose: Camera3DPose, factor: number, view: RigView): Camera3DPose | null {
     this.settling = null;
     const from = this.destination(pose);
-    const { minDistance, maxDistance } = distanceBounds3d(view.width, view.height, view.grid);
-    const distance = Math.min(maxDistance, Math.max(Math.min(minDistance, from.distance), from.distance / factor));
+    const { minDistance, maxDistance } = distanceBoundsFrom3d(from.distance, view.width, view.height, view.grid);
+    const distance = Math.min(maxDistance, Math.max(minDistance, from.distance / factor));
     const next = { ...from, distance };
     if (!this.glide) return next;
     this.glide = next;

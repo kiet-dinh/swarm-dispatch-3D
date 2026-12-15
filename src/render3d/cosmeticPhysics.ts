@@ -1,6 +1,6 @@
 import { DIG } from '../sim';
 import type { Sim } from '../sim';
-import { headingToYaw, isSnappedSpeed, lerpAngle } from './agentMirror';
+import { headingToYaw, isSnappedSpeed, wrapAngle } from './agentMirror';
 import type { AgentFrameSnapshot, AgentMirrorUpdateOptions, ProjectedAgent } from './agentMirror';
 import { resolveViewVisibility } from './hudAndLabels';
 
@@ -517,7 +517,7 @@ export class CosmeticPhysics3D {
       }
       stepSpring(m.drive, m.way, DRIVE_OMEGA, dt);
       // Not scaled by run speed: a turn then leans a mech by its angle, however few frames it takes.
-      m.turn += (lerpAngle(0, agent.yaw - m.yaw, 1) / dt - m.turn) * (1 - Math.exp(-TURN_FOLLOW * dt));
+      m.turn += (wrapAngle(agent.yaw - m.yaw) / dt - m.turn) * (1 - Math.exp(-TURN_FOLLOW * dt));
       stepSpring(m.pitch, -clamp(m.drive.x * 0.05 + m.drive.v * 0.03, MAX_LEAN), SUSPENSION_OMEGA, dt);
       stepSpring(m.roll, -clamp(m.turn * 0.05, MAX_BANK), SUSPENSION_OMEGA, dt);
       stepSpring(m.heave, -Math.min(MAX_SQUAT, Math.max(0, -m.drive.v * Math.sign(m.drive.x)) * 0.03), SUSPENSION_OMEGA, dt);

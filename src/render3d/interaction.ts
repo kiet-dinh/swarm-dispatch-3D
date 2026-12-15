@@ -1,6 +1,6 @@
 import { cfgOf, reach, vision } from '../sim';
 import type { Sim } from '../sim';
-import { lerpAngle } from './agentMirror';
+import { lerpAngle, wrapAngle } from './agentMirror';
 import type { AgentFrameSnapshot, ProjectedAgent } from './agentMirror';
 import {
   CAMERA_FOV_DEG,
@@ -255,7 +255,7 @@ export function stepCameraTransition(pose: Camera3DPose, goal: Camera3DPose, dtS
     Math.hypot(next.targetX - goal.targetX, next.targetZ - goal.targetZ) < TRANSITION_EPS &&
     Math.abs(next.distance - goal.distance) < TRANSITION_EPS &&
     Math.abs(next.polar - goal.polar) < TRANSITION_EPS_RAD &&
-    Math.abs(lerpAngle(0, goal.azimuth - azimuth, 1)) < TRANSITION_EPS_RAD;
+    Math.abs(wrapAngle(goal.azimuth - azimuth)) < TRANSITION_EPS_RAD;
   return arrived ? goal : next;
 }
 
@@ -308,7 +308,7 @@ export class ChaseCamera3D {
     let { polar, azimuth, distance } = pose;
     if (steer) {
       // Yaw 0 faces +X and azimuth 0 stands to the south (+Z), so directly behind is a quarter turn back.
-      const offset = lerpAngle(0, azimuth - (target.yaw - Math.PI / 2), 1);
+      const offset = wrapAngle(azimuth - (target.yaw - Math.PI / 2));
       const pull = (this.turnVelocity + CHASE_TURN_RATE * offset) * dtSec;
       const turnDecay = Math.exp(-CHASE_TURN_RATE * dtSec);
       this.turnVelocity = (this.turnVelocity - CHASE_TURN_RATE * pull) * turnDecay;
