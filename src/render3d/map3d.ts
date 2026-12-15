@@ -96,6 +96,7 @@ import {
   computeSelectionOverlay,
   findProjectedAgent,
   isClickGesture,
+  isPanDrag,
   pickAgentHybrid,
 } from './interaction';
 import type { FollowMode } from './interaction';
@@ -2179,11 +2180,15 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   };
 
   const activePointers = new Set<number>();
-  let clickPointerId: number | null = null;
-  let downX = 0;
-  let downY = 0;
-  let pointerDragged = false;
-  let downIsPan = false;
+  /** The press under way, from the first pointer down until it lifts. Only a left press that never drags can pick. */
+  let press: {
+    pointerId: number;
+    x: number;
+    y: number;
+    canPick: boolean;
+    isPan: boolean;
+    dragged: boolean;
+  } | null = null;
 
   let hovering = false;
   let hoverX = 0;
@@ -2266,7 +2271,9 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const onPointerDownCapture = (e: PointerEvent) => {
     activePointers.add(e.pointerId);
     const s = simRef.current;
-    if (e.button === 0 && activePointers.size === 1 && s) {
+    const isFirst = activePointers.size === 1;
+    const isPrimary = isFirst && e.button === 0;
+    if (isPrimary && s) {
       const rect = dom.getBoundingClientRect();
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
@@ -2276,21 +2283,25 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
         e.stopPropagation();
         e.preventDefault();
         activePointers.delete(e.pointerId);
-        clickPointerId = null;
+        press = null;
         moveCamera(applyMinimapJump(pose, hit, size.w, size.h, s.grid));
         onCancelFollow();
         return;
       }
-      clickPointerId = e.pointerId;
-      downX = e.clientX;
-      downY = e.clientY;
-      pointerDragged = false;
-      downIsPan = !e.shiftKey && !e.ctrlKey && !e.metaKey;
-    } else {
-      pointerDragged = true;
-      downIsPan = false;
-      rig.takeOver();
     }
+    if (isFirst) {
+      press = {
+        pointerId: e.pointerId,
+        x: e.clientX,
+        y: e.clientY,
+        canPick: isPrimary,
+        isPan: isPanDrag(e),
+        dragged: false,
+      };
+    } else if (press) {
+      press.dragged = true;
+    }
+    if (!isPrimary) rig.takeOver();
   };
 
   const onPointerMove = (e: PointerEvent) => {
@@ -2300,11 +2311,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       hoverX = e.clientX;
       hoverY = e.clientY;
     }
-    if (e.pointerId !== clickPointerId || pointerDragged) return;
-    if (!isClickGesture(e.clientX - downX, e.clientY - downY)) {
-      pointerDragged = true;
+    if (!press || e.pointerId !== press.pointerId || press.dragged) return;
+    if (!isClickGesture(e.clientX - press.x, e.clientY - press.y)) {
+      press.dragged = true;
       rig.takeOver();
-      if (downIsPan && followRef.current) {
+      if (press.isPan && followRef.current) {
         onCancelFollow();
       }
     }
@@ -2312,14 +2323,9 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
   const onPointerEnd = (e: PointerEvent) => {
     activePointers.delete(e.pointerId);
-    const wasClick =
-      e.type === 'pointerup' &&
-      e.pointerId === clickPointerId &&
-      !pointerDragged &&
-      activePointers.size === 0;
-    if (e.pointerId === clickPointerId) {
-      clickPointerId = null;
-    }
+    if (!press || e.pointerId !== press.pointerId) return;
+    const wasClick = e.type === 'pointerup' && press.canPick && !press.dragged && activePointers.size === 0;
+    press = null;
     if (wasClick) {
       pickAtClientPoint(e.clientX, e.clientY);
     }
