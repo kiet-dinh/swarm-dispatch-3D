@@ -367,6 +367,18 @@ describe('AgentMirror3D Read-Only Mirror', () => {
 });
 
 describe('FrameThrottle3D speed-tier redraw throttling', () => {
+  it('draws at once on going from 1x-16x to 64x or Max, so nothing from the slower speed lingers on screen', () => {
+    const sim = createSim(LEVELS[0], withDefaults(LEVELS[0]), levelSeed(0));
+    const view = { sim, viewFleet: null, selectedId: null };
+    for (const speed of [64, 'max'] as const) {
+      const throttle = new FrameThrottle3D();
+      throttle.markDrawn({ nowMs: 1000, speed: 16, ...view });
+      expect(throttle.shouldDraw({ nowMs: 1016, speed, running: true, cameraDirty: false, ...view })).toBe(true);
+      throttle.markDrawn({ nowMs: 1016, speed, ...view });
+      expect(throttle.shouldDraw({ nowMs: 1032, speed, running: true, cameraDirty: false, ...view })).toBe(false);
+    }
+  });
+
   it('throttles redraws to MAX_DRAW_MS at 64x and Max unless interaction occurs, and never throttles at 1x-16x', () => {
     const sim = createSim(LEVELS[0], withDefaults(LEVELS[0]), levelSeed(0));
     const throttle = new FrameThrottle3D();
@@ -377,7 +389,7 @@ describe('FrameThrottle3D speed-tier redraw throttling', () => {
     expect(
       throttle.shouldDraw({ nowMs: 1000, speed: 64, running: true, sim, viewFleet: null, selectedId: null, cameraDirty: false }),
     ).toBe(true);
-    throttle.markDrawn({ nowMs: 1000, sim, viewFleet: null, selectedId: null });
+    throttle.markDrawn({ nowMs: 1000, speed: 64, sim, viewFleet: null, selectedId: null });
 
     // Within MAX_DRAW_MS at 64x or Max with no interaction -> throttled.
     expect(

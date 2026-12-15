@@ -226,6 +226,12 @@ const MAX_FRAME_S = 0.1;
 /** Height at which a chunk comes to rest on a cell's Rubble. */
 const restHeight = (s: Sim, i: number) => RUBBLE_REST_Y * Math.min(1, s.rubble[i] / DIG.cellCap);
 
+/** Whether any colony here breeds Guards. */
+function breedsGuards(s: Sim): boolean {
+  for (let k = 0; k < s.fleets.length; k++) if (s.fleets[k].cfg.breed) return true;
+  return false;
+}
+
 const clamp = (v: number, most: number) => Math.max(-most, Math.min(most, v));
 
 /**
@@ -292,8 +298,8 @@ export class CosmeticPhysics3D {
     if (s !== this.sim) {
       this.reset();
       this.sim = s;
-      this.readTerrain(s, null);
-      this.readWork(s, null);
+      this.syncTerrain(s, null);
+      this.syncWork(s, null);
     }
     // Particles belong to the view they were seen in: another fleet may not have seen that ground.
     if (options.viewFleet !== this.viewFleet) {
@@ -319,8 +325,8 @@ export class CosmeticPhysics3D {
     this.frame.storm = s.limit > 0 ? Math.min(1, Math.max(0, (s.tick / s.limit - STORM_FROM) / (1 - STORM_FROM))) : 0;
     if (dt > 0 && !s.over) this.blow(s, seen, dt);
     const shown = active && s.tick - this.tick <= MAX_TICK_JUMP ? seen : null;
-    if (s.terrainV !== this.terrainV) this.readTerrain(s, shown);
-    if (s.tick !== this.tick) this.readWork(s, shown);
+    if (s.terrainV !== this.terrainV) this.syncTerrain(s, shown);
+    if (s.tick !== this.tick) this.syncWork(s, shown);
     return this.frame;
   }
 
@@ -352,7 +358,7 @@ export class CosmeticPhysics3D {
    * Compare the Rubble with what lay there at the last Terrain Version, and drop rocks where more fell on ground in
    * `seen`. Unseen ground is only noted, so seeing it later shows no fall. With `seen` null nothing drops.
    */
-  private readTerrain(s: Sim, seen: Uint8Array | null): void {
+  private syncTerrain(s: Sim, seen: Uint8Array | null): void {
     const { w, h, size } = s.grid;
     if (this.fallen.length !== size) this.fallen = new Int32Array(size);
     this.terrainV = s.terrainV;
@@ -374,7 +380,7 @@ export class CosmeticPhysics3D {
    * Compare what each Agent carries, and the loose Ore, with the last tick looked at, and throw particles for work
    * done on ground in `seen`. With `seen` null it only takes stock.
    */
-  private readWork(s: Sim, seen: Uint8Array | null): void {
+  private syncWork(s: Sim, seen: Uint8Array | null): void {
     const { w, h } = s.grid;
     const tick = s.tick;
     this.tick = tick;
@@ -423,14 +429,9 @@ export class CosmeticPhysics3D {
       this.piles.set(d.id, d.amt0);
       // Ore also lands loose when a worker sets it down or an Agent dies. `knockedBy` marks a Guard's pile only on
       // missions whose colonies breed Guards; on the others the only Ore to land loose while knocks rise is knocked.
-      if (!knocked || !seen?.[s.grid.idx(d.x, d.y)] || (d.knockedBy === undefined && this.breeds(s))) continue;
+      if (!knocked || !seen?.[s.grid.idx(d.x, d.y)] || (d.knockedBy === undefined && breedsGuards(s))) continue;
       this.sparks(d.x + 0.5 - w / 2, d.y + 0.5 - h / 2, KNOCK_SPARKS);
     }
-  }
-
-  private breeds(s: Sim): boolean {
-    for (let k = 0; k < s.fleets.length; k++) if (s.fleets[k].cfg.breed) return true;
-    return false;
   }
 
   private sparks(x: number, z: number, count: number): void {

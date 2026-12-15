@@ -879,8 +879,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     const moteGeo = createMoteGeometry();
     const moteFade = new InstancedBufferAttribute(new Float32Array(MOTE_CAPACITY), 1);
     moteGeo.setAttribute('fade', moteFade);
-    const solids = createAgentInstancedMesh(chunkGeo, chunkMat, SOLID_CAPACITY, false, dioramaWorld);
-    const motes = createAgentInstancedMesh(moteGeo, moteMat, MOTE_CAPACITY, false, dioramaWorld);
+    const solids = createInstancedMesh(chunkGeo, chunkMat, SOLID_CAPACITY, false, dioramaWorld);
+    const motes = createInstancedMesh(moteGeo, moteMat, MOTE_CAPACITY, false, dioramaWorld);
     for (const item of [chunkGeo, moteGeo, chunkMat, moteMat, solids, motes]) tracker.add(() => item.dispose());
 
     dio = {
@@ -1066,7 +1066,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   };
   tracker.add(disposeAgentPools);
 
-  const createAgentInstancedMesh = (
+  const createInstancedMesh = (
     geo: BufferGeometry,
     mat: MeshStandardMaterial | MeshBasicMaterial,
     capacity: number,
@@ -1088,20 +1088,20 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     agentPoolCapacity = Math.max(128, Math.ceil(needed * 1.5));
 
     agentPools = {
-      scout: createAgentInstancedMesh(scoutGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
-      hauler: createAgentInstancedMesh(haulerGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
-      digger: createAgentInstancedMesh(diggerGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
-      beacon: createAgentInstancedMesh(beaconGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
-      guard: createAgentInstancedMesh(guardGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
-      orePayload: createAgentInstancedMesh(orePayloadGeo, orePayloadMat, agentPoolCapacity, true),
-      rubblePayload: createAgentInstancedMesh(rubblePayloadGeo, rubblePayloadMat, agentPoolCapacity, true),
-      beaconHalo: createAgentInstancedMesh(beaconHaloGeo, beaconHaloMat, agentPoolCapacity, false),
-      fleetRing: createAgentInstancedMesh(fleetRingGeo, fleetRingMat, agentPoolCapacity, false),
-      blockedRing: createAgentInstancedMesh(blockedRingGeo, blockedRingMat, agentPoolCapacity, false),
+      scout: createInstancedMesh(scoutGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
+      hauler: createInstancedMesh(haulerGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
+      digger: createInstancedMesh(diggerGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
+      beacon: createInstancedMesh(beaconGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
+      guard: createInstancedMesh(guardGeo, agentMat, agentPoolCapacity, true, tacticalAgents),
+      orePayload: createInstancedMesh(orePayloadGeo, orePayloadMat, agentPoolCapacity, true),
+      rubblePayload: createInstancedMesh(rubblePayloadGeo, rubblePayloadMat, agentPoolCapacity, true),
+      beaconHalo: createInstancedMesh(beaconHaloGeo, beaconHaloMat, agentPoolCapacity, false),
+      fleetRing: createInstancedMesh(fleetRingGeo, fleetRingMat, agentPoolCapacity, false),
+      blockedRing: createInstancedMesh(blockedRingGeo, blockedRingMat, agentPoolCapacity, false),
     };
     const mechPool = (role: Role): DioramaRolePool => ({
-      chassis: createAgentInstancedMesh(mechGeometries[role].chassis, mechMat, agentPoolCapacity, true, dioramaAgents),
-      rig: createAgentInstancedMesh(mechGeometries[role].rig, mechMat, agentPoolCapacity, true, dioramaAgents),
+      chassis: createInstancedMesh(mechGeometries[role].chassis, mechMat, agentPoolCapacity, true, dioramaAgents),
+      rig: createInstancedMesh(mechGeometries[role].rig, mechMat, agentPoolCapacity, true, dioramaAgents),
     });
     dioramaPools = {
       scout: mechPool('scout'),
@@ -1111,8 +1111,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       guard: mechPool('guard'),
     };
     dioramaExtras = {
-      contactShadow: createAgentInstancedMesh(contactShadowGeo, contactShadowMat, agentPoolCapacity, false, dioramaAgents),
-      headlamp: createAgentInstancedMesh(headlampGeo, headlampMat, agentPoolCapacity, false, dioramaAgents),
+      contactShadow: createInstancedMesh(contactShadowGeo, contactShadowMat, agentPoolCapacity, false, dioramaAgents),
+      headlamp: createInstancedMesh(headlampGeo, headlampMat, agentPoolCapacity, false, dioramaAgents),
     };
     scoutIds = new Int32Array(agentPoolCapacity);
     haulerIds = new Int32Array(agentPoolCapacity);
@@ -2454,7 +2454,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
     bloom.render();
     hudOverlay.render(s, currentPose, currentZoom, vf, palette, size.w, size.h);
-    throttle.markDrawn({ nowMs: now, sim: s, viewFleet: vf, selectedId: selId });
+    throttle.markDrawn({ nowMs: now, speed, sim: s, viewFleet: vf, selectedId: selId });
     cameraDirty = false;
   };
 
@@ -2489,7 +2489,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   billboardLabels.update(sim0, palette, viewFleetRef.current, initialCellPx);
   bloom.render();
   hudOverlay.render(sim0, initialPose, initialZoom, viewFleetRef.current, palette, size.w, size.h);
-  throttle.markDrawn({ nowMs: performance.now(), sim: sim0, viewFleet: viewFleetRef.current, selectedId: selectedIdRef.current });
+  throttle.markDrawn({ nowMs: performance.now(), speed: speedRef.current, sim: sim0, viewFleet: viewFleetRef.current, selectedId: selectedIdRef.current });
   raf = requestAnimationFrame(frame);
   tracker.add(() => cancelAnimationFrame(raf));
 
