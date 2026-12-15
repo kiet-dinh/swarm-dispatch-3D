@@ -360,6 +360,28 @@ export function createContactShadowGeometry(): BufferGeometry {
   return disc;
 }
 
+/** One tumbling rock chunk or Ore spark of unit radius: a squashed faceted stone, darker underneath. */
+export function createChunkGeometry(): BufferGeometry {
+  const stone = nonIndexed(new DodecahedronGeometry(1, 0));
+  stone.scale(1.1, 0.8, 0.95);
+  stone.translate(0, 0.8, 0);
+  bakeHeightAo(stone, 1.6, 0.55, 0.8);
+  stone.translate(0, -0.8, 0);
+  return stone;
+}
+
+/** One dust mote or wind streak: a unit-wide disc facing +Z, fading to nothing at its rim. */
+export function createMoteGeometry(): BufferGeometry {
+  const disc = nonIndexed(new CircleGeometry(0.5, 12));
+  const pos = disc.getAttribute('position');
+  const colors = new Float32Array(pos.count * 4).fill(1);
+  for (let i = 0; i < pos.count; i++) {
+    colors[i * 4 + 3] = Math.hypot(pos.getX(i), pos.getY(i)) < 0.01 ? 1 : 0;
+  }
+  disc.setAttribute('color', new Float32BufferAttribute(colors, 4));
+  return disc;
+}
+
 /**
  * A Scout headlamp pool on the ground: a narrow fan reaching forward along +X from the Agent, bright at the lamp
  * and fading to black at its far edge (drawn additively, so black adds nothing).

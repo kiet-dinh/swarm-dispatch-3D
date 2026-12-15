@@ -224,6 +224,7 @@ export class BillboardLabelLayer3D {
       if (!rec) {
         const { texture, aspect } = buildLabelTexture(entry.text, entry.color);
         const material = new SpriteMaterial({
+          fog: false,
           map: texture,
           transparent: true,
           depthTest: false,
