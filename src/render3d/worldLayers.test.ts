@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { LEVELS, PING_TICKS, TPS, createSim, levelSeed, reach, step, withDefaults } from '../sim';
 import { cellToWorld } from './sceneController';
-import { SCENT_COLOR_DANGER, SCENT_COLOR_FLEET_B, SCENT_COLOR_TRAIL, WorldLayers3D } from './worldLayers';
+import {
+  BEACON_ARC_Y,
+  SCENT_COLOR_DANGER,
+  SCENT_COLOR_FLEET_B,
+  SCENT_COLOR_TRAIL,
+  SCENT_SHIMMER_MAX,
+  WorldLayers3D,
+  beaconArcPoint,
+} from './worldLayers';
 import type { WorldLayersPalette } from './worldLayers';
 
 const PALETTE: WorldLayersPalette = {
@@ -779,5 +787,79 @@ describe('WorldLayers3D — Diorama 3D crystalline Ore & Base stations', () => {
     expect(faint).toBeGreaterThan(0);
     expect(faint).toBeLessThanOrEqual(0.2 + 1e-9);
     expect(peak(2)).toBeGreaterThan(0.9);
+  });
+});
+
+describe('WorldLayers3D — Diorama 3D Beacon arcs and scent shimmer', () => {
+  const LIVE = { dtMs: 100, speed: 1, running: true, viewFleet: null, cellPx: 20 } as const;
+
+  /** Two planted Beacons in radio reach, `gap` cells apart. */
+  function linkedSim(gap: number, comm: 'radio' | 'trails' = 'radio') {
+    const { level, idx } = levelById('echo-canyon');
+    const base = withDefaults(level);
+    const sim = createSim(level, { ...base, comm, crew: { ...base.crew, beacon: 2 } }, levelSeed(idx));
+    const [a, b] = sim.agents.filter((x) => x.role === 'beacon' && x.fleet === 0);
+    for (const x of [a, b]) x.state = 'planted';
+    a.x = 4;
+    a.y = 10;
+    b.x = 4 + gap;
+    b.y = 10;
+    return { sim, a, b };
+  }
+
+  it('lifts a link into a parabola: ends on the Beacons, highest halfway, the same both ways', () => {
+    const { sim, a, b } = linkedSim(6);
+    const link = new WorldLayers3D().update(sim, PALETTE, LIVE).beaconLinks[0];
+    const at = (t: number) => beaconArcPoint(link, t, { x: 0, y: 0, z: 0 });
+    const pa = cellToWorld(a.x + 0.5, a.y + 0.5, sim.grid);
+    const pb = cellToWorld(b.x + 0.5, b.y + 0.5, sim.grid);
+
+    expect(at(0)).toEqual({ x: pa.x, y: BEACON_ARC_Y, z: pa.z });
+    expect(at(1)).toEqual({ x: pb.x, y: BEACON_ARC_Y, z: pb.z });
+    expect(at(0.5).x).toBeCloseTo((pa.x + pb.x) / 2, 6);
+    const apex = at(0.5).y - BEACON_ARC_Y;
+    expect(apex).toBeGreaterThan(0.5);
+    // A parabola is at three quarters of its height a quarter of the way along.
+    expect(at(0.25).y - BEACON_ARC_Y).toBeCloseTo(0.75 * apex, 6);
+    expect(at(0.75).y).toBeCloseTo(at(0.25).y, 6);
+  });
+
+  it('arches longer links higher, but never out of the diorama', () => {
+    const rise = (gap: number) => new WorldLayers3D().update(linkedSim(gap).sim, PALETTE, LIVE).beaconLinks[0].rise;
+    expect(rise(8)).toBeGreaterThan(rise(4));
+    const { sim, a } = linkedSim(1);
+    expect(rise(Math.floor(reach(sim, a)))).toBeLessThanOrEqual(3);
+  });
+
+  it('sends a pulse along a live radio link, holds it on Pause, and sends none without radio', () => {
+    const { sim } = linkedSim(6);
+    const layers = new WorldLayers3D();
+    const first = layers.update(sim, PALETTE, LIVE).beaconLinks[0].pulse!;
+    const second = layers.update(sim, PALETTE, LIVE).beaconLinks[0].pulse!;
+    expect(first).toBeGreaterThanOrEqual(0);
+    expect(first).toBeLessThan(1);
+    expect(second).not.toBe(first);
+
+    expect(layers.update(sim, PALETTE, { ...LIVE, running: false }).beaconLinks[0].pulse).toBe(second);
+
+    const silent = new WorldLayers3D().update(linkedSim(6, 'trails').sim, PALETTE, LIVE);
+    expect(silent.beaconLinks[0].pulse).toBeNull();
+  });
+
+  it('animates scent only while running, and its crest never outshines the Fleet color', () => {
+    const { sim } = linkedSim(6);
+    const layers = new WorldLayers3D();
+    const t0 = layers.update(sim, PALETTE, LIVE).ambientSec;
+    const t1 = layers.update(sim, PALETTE, LIVE).ambientSec;
+    expect(t1).toBeGreaterThan(t0);
+    expect(layers.update(sim, PALETTE, { ...LIVE, running: false }).ambientSec).toBe(t1);
+
+    const open = sim.rock.findIndex((r, i) => r === 0 && sim.shown[i] === 1);
+    sim.fleets[0].ph[open] = 1000;
+    const snap = layers.update(sim, PALETTE, LIVE);
+    let strongest = 0;
+    for (let i = 0; i < snap.scentCount; i++) strongest = Math.max(strongest, snap.scentData[i * 4 + 2]);
+    expect(strongest).toBeCloseTo(0.75, 6);
+    expect(strongest * SCENT_SHIMMER_MAX).toBeLessThanOrEqual(1);
   });
 });

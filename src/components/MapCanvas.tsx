@@ -8,6 +8,7 @@ import {
   centerOn, clampCamera, fitCamera, maxZoom, minimapRect, toView, toWorld, zoomAt,
 } from '../render/camera';
 import type { Camera } from '../render/camera';
+import type { FollowMode } from '../render3d/interaction';
 import type { Map3DHandle, Map3DOptions } from '../render3d/map3d';
 
 type ViewMode = '2d' | '3d' | '3d+';
@@ -39,6 +40,8 @@ const FOLLOW_ZOOM = 2.5;
  * switches and remounts, and back to On on a fresh page load (never written to storage).
  */
 let sessionBloom = true;
+/** The Orbit | Chase chip's setting, kept for the page session in the same way. */
+let sessionFollowMode: FollowMode = 'orbit';
 /** How long a non-blocking WebGL fallback notice stays visible. */
 const NOTICE_MS = 5000;
 
@@ -92,6 +95,13 @@ export function MapCanvas({
     sessionBloom = on;
     setBloomState(on);
   }, []);
+  const [followMode, setFollowModeState] = useState(sessionFollowMode);
+  const followModeRef = useRef(followMode);
+  followModeRef.current = followMode;
+  const setFollowMode = (next: FollowMode) => {
+    sessionFollowMode = next;
+    setFollowModeState(next);
+  };
 
   const mod3dRef = useRef<Map3DModule | null>(null);
   const map3dRef = useRef<Map3DHandle | null>(null);
@@ -252,6 +262,7 @@ export function MapCanvas({
         container: host,
         initialStyle: modeRef.current === '3d+' ? 'diorama' : 'tactical',
         initialBloom: bloomRef.current,
+        initialFollowMode: followModeRef.current,
         simRef,
         viewFleetRef: viewRef,
         selectedIdRef: selRef,
@@ -318,6 +329,10 @@ export function MapCanvas({
   useEffect(() => {
     map3dRef.current?.setBloom(bloom);
   }, [bloom]);
+
+  useEffect(() => {
+    map3dRef.current?.setFollowMode(followMode);
+  }, [followMode]);
 
   // ---- pointer gestures (2D mode): drag to pan, pinch to zoom, click to select
 
@@ -487,6 +502,26 @@ export function MapCanvas({
               onClick={() => setBloom(!bloom)}
             >
               Bloom
+            </button>
+          </div>
+        )}
+        {mode === '3d+' && follow && selectedId != null && (
+          <div className="camctl" role="group" aria-label="Follow camera">
+            <button
+              type="button"
+              aria-pressed={followMode === 'orbit'}
+              title="Orbit: keep your own angle on the agent"
+              onClick={() => setFollowMode('orbit')}
+            >
+              Orbit
+            </button>
+            <button
+              type="button"
+              aria-pressed={followMode === 'chase'}
+              title="Chase: ride along behind the agent"
+              onClick={() => setFollowMode('chase')}
+            >
+              Chase
             </button>
           </div>
         )}

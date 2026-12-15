@@ -5,7 +5,6 @@ import {
   BufferAttribute,
   BufferGeometry,
   Color,
-  CustomBlending,
   CylinderGeometry,
   DirectionalLight,
   DodecahedronGeometry,
@@ -23,7 +22,6 @@ import {
   LineSegments,
   MOUSE,
   Matrix4,
-  MaxEquation,
   Mesh,
   MeshBasicMaterial,
   MeshStandardMaterial,
@@ -65,6 +63,8 @@ import {
   BASE_CORNER,
   HOPPER_FILL_HEIGHT,
   HOPPER_FLOOR_Y,
+  SCENT_RIBBON_SCALE,
+  SCENT_TILE,
   STROBE_Y,
   createBasaltColumnGeometry,
   createBaseStationGeometries,
@@ -72,8 +72,10 @@ import {
   createContactShadowGeometry,
   createCrystalShardGeometry,
   createHeadlampConeGeometry,
+  createHoverReticleGeometry,
   createMoteGeometry,
   createRubbleMoundGeometry,
+  createScentMaterial,
   createSurfaceMaps,
 } from './proceduralMaterials';
 import type { SurfaceKind, SurfaceMaps } from './proceduralMaterials';
@@ -83,18 +85,25 @@ import {
   SCENT_COLOR_DANGER,
   SCENT_COLOR_FLEET_B,
   WorldLayers3D,
+  beaconArcPoint,
 } from './worldLayers';
 import type { WorldLayersSnapshot } from './worldLayers';
 import { applyMinimapJump, hitTestMinimap } from './hudAndLabels';
 import { BillboardLabelLayer3D, HudOverlay2D } from './hudOverlay';
 import {
+  CHASE_DISTANCE,
+  ChaseCamera3D,
+  computeHoverReticle,
   computeSelectionOverlay,
   findProjectedAgent,
   followDistance3d,
   isClickGesture,
   pickAgentHybrid,
+  resolveCameraMode,
+  stepCameraTransition,
   stepFollowCamera3d,
 } from './interaction';
+import type { FollowMode } from './interaction';
 import {
   CAMERA_FOV_DEG,
   DisposalTracker,
@@ -104,6 +113,7 @@ import {
   camera2dTo3d,
   cellHash,
   camera3dTo2d,
+  clampCamera3d,
   distanceBounds3d,
   fitCamera3d,
   fitDistance3d,
@@ -118,6 +128,8 @@ export interface Map3DOptions {
   initialStyle: Map3DStyle;
   /** The player's Bloom chip; Selective Bloom only ever runs in Diorama 3D. */
   initialBloom: boolean;
+  /** The player's Orbit | Chase chip; the Chase Cam only ever runs in Diorama 3D while Follow is on. */
+  initialFollowMode: FollowMode;
   simRef: MutableRefObject<Sim | null>;
   viewFleetRef: MutableRefObject<number | null>;
   selectedIdRef: MutableRefObject<number | null>;
@@ -138,6 +150,7 @@ export interface Map3DOptions {
 export interface Map3DHandle {
   setStyle: (style: Map3DStyle) => void;
   setBloom: (enabled: boolean) => void;
+  setFollowMode: (mode: FollowMode) => void;
   zoomBy: (factor: number) => void;
   fit: () => void;
   getCamera2D: () => Camera;
@@ -170,6 +183,11 @@ const PING_RING_WIDTH = 0.12;
 const SELECTION_Y = 0.055;
 const SELECTION_TARGET_Y = 0.12;
 const BEACON_LINK_Y = 0.42;
+const BEACON_ARC_SEGMENTS = 20;
+const BEACON_PULSE_RADIUS = 0.13;
+const HOVER_Y = 0.05;
+/** While the pointer rests, the Agent under it is looked up again this often, as Agents walk beneath it. */
+const HOVER_REPICK_MS = 100;
 const CONTEXT_LOST_GRACE_MS = 1500;
 const FIT_ANGLE_EPS = 0.03;
 const BEACON_HALO_SPIN = 1.4;
@@ -512,6 +530,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     container,
     initialStyle,
     initialBloom,
+    initialFollowMode,
     simRef,
     viewFleetRef,
     selectedIdRef,
@@ -1124,18 +1143,10 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   };
 
   // Shared world-layer geometries & materials (Signals, Stigmergy, Ore deposits, survey grid).
-  const scentGeo = new PlaneGeometry(0.86, 0.86);
+  const scentGeo = new PlaneGeometry(SCENT_TILE, SCENT_TILE);
   scentGeo.rotateX(-Math.PI / 2);
-  // Max, not additive: a trail brightens the ground to its own colour but never sums past it, so trails stay
-  // faithful to the palette and can never cross the Selective Bloom threshold in the half-float target.
-  const scentMat = new MeshBasicMaterial({
-    color: 0xffffff,
-    transparent: true,
-    blending: CustomBlending,
-    blendEquation: MaxEquation,
-    depthWrite: false,
-    fog: false,
-  });
+  const scentUniforms = { ribbon: { value: 0 }, time: { value: 0 } };
+  const scentMat = createScentMaterial(scentUniforms);
   const wearGeo = new PlaneGeometry(1, 1);
   wearGeo.rotateX(-Math.PI / 2);
   const wearMat = new MeshBasicMaterial({ color: 0xffffff });
@@ -1147,11 +1158,25 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   // Radio pings are thin rings only, as in 2D: no fill over the Agents inside them.
   const pingRingGeo = createPingRingGeometry();
   const pingRingMat = createPingRingMaterial();
+  // Diorama 3D: data pulses travelling along Beacon arcs, and the ring under the Agent the pointer is over.
+  const beaconPulseGeo = new OctahedronGeometry(BEACON_PULSE_RADIUS, 1);
+  const beaconPulseMat = new MeshBasicMaterial({ color: 0xffffff, fog: false });
+  const hoverGeo = createHoverReticleGeometry();
+  const hoverMat = new MeshBasicMaterial({
+    color: palette.ink,
+    transparent: true,
+    opacity: 0.6,
+    depthWrite: false,
+    fog: false,
+  });
+  const hoverMesh = new Mesh(hoverGeo, hoverMat);
+  hoverMesh.visible = false;
+  scene.add(hoverMesh);
 
-  for (const geo of [scentGeo, wearGeo, surveyGeo, oreChunkGeo, pingRingGeo]) {
+  for (const geo of [scentGeo, wearGeo, surveyGeo, oreChunkGeo, pingRingGeo, beaconPulseGeo, hoverGeo]) {
     tracker.add(() => geo.dispose());
   }
-  for (const mat of [scentMat, wearMat, surveyMat, oreChunkMat, pingRingMat]) {
+  for (const mat of [scentMat, wearMat, surveyMat, oreChunkMat, pingRingMat, beaconPulseMat, hoverMat]) {
     tracker.add(() => mat.dispose());
   }
 
@@ -1160,10 +1185,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const surveyPool = new DynamicInstancedPool(scene, surveyGeo, surveyMat, 256, false);
   const oreChunkPool = new DynamicInstancedPool(scene, oreChunkGeo, oreChunkMat, 128, true);
   const pingRingPool = new DynamicInstancedPool(scene, pingRingGeo, pingRingMat, 32, false);
+  const beaconPulsePool = new DynamicInstancedPool(scene, beaconPulseGeo, beaconPulseMat, 32, false);
   let lastSurveyCount = -1;
   let lastSurveyRef: Float32Array | null = null;
 
-  for (const pool of [scentPool, wearPool, surveyPool, oreChunkPool, pingRingPool]) {
+  for (const pool of [scentPool, wearPool, surveyPool, oreChunkPool, pingRingPool, beaconPulsePool]) {
     tracker.add(() => pool.dispose());
   }
 
@@ -1635,11 +1661,16 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   };
 
   const applyWorldLayersSnapshot = (snap: WorldLayersSnapshot) => {
-    // 1. Fleet scent trails (Signals).
+    const diorama = currentStyle === 'diorama';
+
+    // 1. Fleet scent trails (Signals): flat tiles, or in Diorama 3D soft shimmering ribbons.
+    scentUniforms.ribbon.value = diorama ? 1 : 0;
+    scentUniforms.time.value = snap.ambientSec;
     if (snap.scentCount > 0 || scentPool.mesh) {
       if (snap.scentCount > 0) {
         const { mesh } = scentPool.ensure(snap.scentCount);
-        scratchScale.set(1, 1, 1);
+        const tile = diorama ? SCENT_RIBBON_SCALE : 1;
+        scratchScale.set(tile, 1, tile);
         for (let i = 0; i < snap.scentCount; i++) {
           const o = i * 4;
           scratchPos.set(snap.scentData[o], SCENT_Y, snap.scentData[o + 1]);
@@ -1769,19 +1800,48 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       if (pingRingPool.mesh) finalizeInstancedMesh(pingRingPool.mesh, snap.radioPingCount, true);
     }
 
-    // 8. Planted Beacon network links (Signals).
+    // 8. Planted Beacon network links (Signals): straight, or in Diorama 3D parabolic arcs with travelling pulses.
     beaconActiveLines.begin();
     beaconDimLines.begin();
     for (let i = 0; i < snap.beaconLinkCount; i++) {
       const l = snap.beaconLinks[i];
-      if (l.radioActive) {
-        beaconActiveLines.pushSegment(l.x1, BEACON_LINK_Y, l.z1, l.x2, BEACON_LINK_Y, l.z2);
-      } else {
-        beaconDimLines.pushSegment(l.x1, BEACON_LINK_Y, l.z1, l.x2, BEACON_LINK_Y, l.z2);
+      const lines = l.radioActive ? beaconActiveLines : beaconDimLines;
+      if (!diorama) {
+        lines.pushSegment(l.x1, BEACON_LINK_Y, l.z1, l.x2, BEACON_LINK_Y, l.z2);
+        continue;
+      }
+      let dash = 0;
+      beaconArcPoint(l, 0, scratchPos);
+      for (let k = 1; k <= BEACON_ARC_SEGMENTS; k++) {
+        beaconArcPoint(l, k / BEACON_ARC_SEGMENTS, scratchOffset);
+        dash = lines.pushSegment(
+          scratchPos.x, scratchPos.y, scratchPos.z, scratchOffset.x, scratchOffset.y, scratchOffset.z, undefined, dash,
+        );
+        scratchPos.copy(scratchOffset);
       }
     }
     beaconActiveLines.commit();
     beaconDimLines.commit();
+
+    let pulseCount = 0;
+    if (diorama && snap.beaconLinkCount > 0) {
+      const { mesh } = beaconPulsePool.ensure(snap.beaconLinkCount * 2);
+      scratchScale.set(1, 1, 1);
+      for (let i = 0; i < snap.beaconLinkCount; i++) {
+        const l = snap.beaconLinks[i];
+        if (l.pulse == null) continue;
+        liftGlow(scratchColor.set(l.color));
+        // One each way: either Beacon can relay to the other.
+        for (let way = 0; way < 2; way++) {
+          beaconArcPoint(l, way === 0 ? l.pulse : 1 - l.pulse, scratchPos);
+          scratchMat.compose(scratchPos, scratchIdentityQuat, scratchScale);
+          mesh.setMatrixAt(pulseCount, scratchMat);
+          mesh.setColorAt(pulseCount, scratchColor);
+          pulseCount++;
+        }
+      }
+    }
+    if (beaconPulsePool.mesh) finalizeInstancedMesh(beaconPulsePool.mesh, pulseCount, true);
   };
 
   /** Ore crystal clusters and Base stations: drawn from the Visibility-gated world snapshot only. */
@@ -1940,6 +2000,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     beaconActiveLines.material.color.set(p.beacon);
     beaconDimLines.material.color.set(p.beacon);
     selectionRingLines.material.color.set(p.ink);
+    hoverMat.color.set(p.ink);
     selectionVisionLines.material.color.set(p.ink);
     selectionRadioLines.material.color.set(p.radio);
     selectionTargetLines.material.color.set(p.ink);
@@ -2005,6 +2066,21 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     camera.position.copy(controls.target).add(scratchOffset);
     controls.update();
     cameraDirty = true;
+  };
+
+  /** Where a damped Fit or minimap jump is heading in Diorama 3D, or null while the camera is not on its way. */
+  let transition: Camera3DPose | null = null;
+
+  /** A one-off camera move: damped in Diorama 3D, at once in Tactical 3D. */
+  const moveCamera = (goal: Camera3DPose) => {
+    if (currentStyle === 'diorama') {
+      transition = goal;
+      cameraDirty = true;
+      return;
+    }
+    transition = null;
+    applyPose(goal);
+    reportZoomState();
   };
 
   const cameraMetrics = (s: Sim) => {
@@ -2102,7 +2178,22 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
   let lastAgentSnap: AgentFrameSnapshot | null = null;
   let prevFollow = followRef.current;
-  let followZoomIn = followRef.current;
+  /** Follow easing the orbit distance to its own ('in'), or back out after a Chase Cam ride; null once it has settled. */
+  let followZoom: 'in' | 'out' | null = followRef.current ? 'in' : null;
+  let followMode: FollowMode = initialFollowMode;
+  let cameraMode: 'free' | FollowMode = 'free';
+  const chaseCamera = new ChaseCamera3D();
+
+  /**
+   * The Chase Cam rides closer than the map's zoom limit. Once it ends, the player keeps the distance they are at
+   * and can only move out from there, so the view never jumps.
+   */
+  const applyDistanceBounds = (s: Sim) => {
+    const { minDistance, maxDistance } = distanceBounds3d(size.w, size.h, s.grid);
+    const closest = cameraMode === 'chase' ? CHASE_DISTANCE : camera.position.distanceTo(controls.target);
+    controls.minDistance = Math.min(minDistance, closest);
+    controls.maxDistance = maxDistance;
+  };
 
   const activePointers = new Set<number>();
   let clickPointerId: number | null = null;
@@ -2111,14 +2202,15 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   let pointerDragged = false;
   let downIsPan = false;
 
-  const pickAtClientPoint = (clientX: number, clientY: number) => {
-    const s = simRef.current;
-    if (!s || !lastAgentSnap) return;
-    const rect = dom.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+  let hovering = false;
+  let hoverX = 0;
+  let hoverY = 0;
+  let hoverMoved = false;
+  let hoverPickedAt = 0;
+  let hoveredId: number | null = null;
 
-    const px = clientX - rect.left;
-    const py = clientY - rect.top;
+  /** The Agent at a point on the canvas, by the same rule for hovering and clicking. */
+  const agentAt = (s: Sim, agentSnap: AgentFrameSnapshot, px: number, py: number, rect: DOMRect): number | null => {
     scratchNdc.set((px / rect.width) * 2 - 1, -(py / rect.height) * 2 + 1);
     camera.updateMatrixWorld();
     raycaster.setFromCamera(scratchNdc, camera);
@@ -2149,18 +2241,42 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       : null;
 
     const { cellPx } = cameraMetrics(s);
-    const picked = pickAgentHybrid({
-      directHitAgentId,
-      groundHit,
-      snapshot: lastAgentSnap,
-      cellPx,
-    });
+    return pickAgentHybrid({ directHitAgentId, groundHit, snapshot: agentSnap, cellPx });
+  };
+
+  const pickAtClientPoint = (clientX: number, clientY: number) => {
+    const s = simRef.current;
+    if (!s || !lastAgentSnap) return;
+    const rect = dom.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const picked = agentAt(s, lastAgentSnap, clientX - rect.left, clientY - rect.top, rect);
     if (picked == null) {
-      followZoomIn = false;
+      followZoom = null;
       onCancelFollow();
     }
     onSelect(picked);
     cameraDirty = true;
+  };
+
+  /** Diorama 3D: ring the Agent a click would pick, following it as it walks. */
+  const updateHover = (s: Sim, agentSnap: AgentFrameSnapshot, selectedId: number | null, zoom: number, cellPx: number, now: number) => {
+    if (!hovering || activePointers.size > 0 || currentStyle !== 'diorama') {
+      hoveredId = null;
+    } else if (hoverMoved || now - hoverPickedAt >= HOVER_REPICK_MS) {
+      hoverMoved = false;
+      hoverPickedAt = now;
+      const rect = dom.getBoundingClientRect();
+      const px = hoverX - rect.left;
+      const py = hoverY - rect.top;
+      const onMap = rect.width > 0 && rect.height > 0 && !hitTestMinimap(px, py, size.w, size.h, zoom, s.grid);
+      hoveredId = onMap ? agentAt(s, agentSnap, px, py, rect) : null;
+    }
+    const reticle = computeHoverReticle(agentSnap, hoveredId, selectedId, cellPx);
+    hoverMesh.visible = reticle != null;
+    if (reticle) {
+      hoverMesh.position.set(reticle.wx, HOVER_Y, reticle.wz);
+      hoverMesh.scale.set(reticle.radius, 1, reticle.radius);
+    }
   };
 
   // Intercept minimap clicks in capture phase before OrbitControls starts a pan/orbit gesture,
@@ -2179,9 +2295,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
         e.preventDefault();
         activePointers.delete(e.pointerId);
         clickPointerId = null;
-        followZoomIn = false;
-        applyPose(applyMinimapJump(pose, hit, size.w, size.h, s.grid));
-        reportZoomState();
+        followZoom = null;
+        moveCamera(applyMinimapJump(pose, hit, size.w, size.h, s.grid));
         onCancelFollow();
         return;
       }
@@ -2193,16 +2308,24 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     } else {
       pointerDragged = true;
       downIsPan = false;
-      followZoomIn = false;
+      followZoom = null;
+      transition = null;
     }
   };
 
   const onPointerMove = (e: PointerEvent) => {
+    if (e.pointerType !== 'touch') {
+      hovering = true;
+      hoverMoved = true;
+      hoverX = e.clientX;
+      hoverY = e.clientY;
+    }
     if (e.pointerId !== clickPointerId || pointerDragged) return;
     if (!isClickGesture(e.clientX - downX, e.clientY - downY)) {
       pointerDragged = true;
+      transition = null;
       if (downIsPan && followRef.current) {
-        followZoomIn = false;
+        followZoom = null;
         onCancelFollow();
       }
     }
@@ -2223,20 +2346,27 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     }
   };
 
+  const onPointerLeave = () => {
+    hovering = false;
+  };
+
   const onWheel = () => {
-    followZoomIn = false;
+    followZoom = null;
+    transition = null;
   };
 
   dom.addEventListener('pointerdown', onPointerDownCapture, { capture: true });
   dom.addEventListener('pointermove', onPointerMove);
   dom.addEventListener('pointerup', onPointerEnd);
   dom.addEventListener('pointercancel', onPointerEnd);
+  dom.addEventListener('pointerleave', onPointerLeave);
   dom.addEventListener('wheel', onWheel, { passive: true });
   tracker.add(() => {
     dom.removeEventListener('pointerdown', onPointerDownCapture, { capture: true });
     dom.removeEventListener('pointermove', onPointerMove);
     dom.removeEventListener('pointerup', onPointerEnd);
     dom.removeEventListener('pointercancel', onPointerEnd);
+    dom.removeEventListener('pointerleave', onPointerLeave);
     dom.removeEventListener('wheel', onWheel);
   });
 
@@ -2257,9 +2387,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
 
-    const bounds = distanceBounds3d(w, h, g);
-    controls.minDistance = bounds.minDistance;
-    controls.maxDistance = bounds.maxDistance;
+    applyDistanceBounds(s);
+    if (transition) transition = clampCamera3d(transition, w, h, g);
 
     palette = readPalette(container);
     applyPaletteColors(palette);
@@ -2361,16 +2490,23 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       throttle.reset();
       accumulatedDtMs = 0;
       if (!preserve) {
-        followZoomIn = false;
+        followZoom = null;
+        transition = null;
         onSimReset();
         applyPose(fitCamera3d(size.w, size.h, s.grid));
       }
       cameraDirty = true;
     }
 
+    applyDistanceBounds(s);
     controls.update(dt);
+    if (transition && !followRef.current) {
+      const next = stepCameraTransition(getCurrentPose(), transition, Math.min(0.1, dt));
+      if (next === transition) transition = null;
+      applyPose(next);
+    }
     clampControlsTarget();
-    if (cameraDirty && !followZoomIn) reportZoomState();
+    if (cameraDirty && followZoom == null && !transition) reportZoomState();
 
     accumulatedDtMs += dt * 1000;
 
@@ -2382,10 +2518,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     const now = performance.now();
 
     if (follow && !prevFollow) {
-      followZoomIn = true;
+      followZoom = 'in';
+      transition = null;
       cameraDirty = true;
     } else if (!follow && prevFollow) {
-      followZoomIn = false;
+      followZoom = null;
     }
     prevFollow = follow;
 
@@ -2407,25 +2544,40 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     });
     lastAgentSnap = agentSnap;
 
-    if (follow && selId != null) {
-      const target = findProjectedAgent(agentSnap, selId);
-      if (target) {
-        const wasZoomingIn = followZoomIn;
-        const nextPose = stepFollowCamera3d(getCurrentPose(), target, {
-          dtSec: Math.min(0.1, frameDtMs / 1000),
-          width: size.w,
-          height: size.h,
-          grid: s.grid,
-          zoomIn: followZoomIn,
-        });
-        if (followZoomIn && nextPose.distance <= followDistance3d(size.w, size.h, s.grid) + 0.05) {
-          followZoomIn = false;
-        }
-        applyPose(nextPose);
-        if (wasZoomingIn && !followZoomIn) {
-          reportZoomState();
-        }
+    const target = follow ? findProjectedAgent(agentSnap, selId) : null;
+    const nextMode = resolveCameraMode({
+      diorama: currentStyle === 'diorama',
+      follow,
+      followMode,
+      hasTarget: target != null,
+    });
+    if (nextMode !== cameraMode) {
+      if (nextMode === 'chase') followZoom = 'in';
+      else if (cameraMode === 'chase') followZoom = nextMode === 'orbit' && target ? 'out' : null;
+      cameraMode = nextMode;
+      chaseCamera.reset();
+      applyDistanceBounds(s);
+    }
+    if (target) {
+      const view = { dtSec: Math.min(0.1, frameDtMs / 1000), width: size.w, height: size.h, grid: s.grid };
+      const pose = getCurrentPose();
+      const chasing = cameraMode === 'chase';
+      const nextPose = chasing
+        ? chaseCamera.step(pose, target, { ...view, steer: activePointers.size === 0, zoom: followZoom === 'in' })
+        : stepFollowCamera3d(pose, target, { ...view, zoomIn: followZoom === 'in', zoomOut: followZoom === 'out' });
+      const restDistance = chasing ? CHASE_DISTANCE : followDistance3d(size.w, size.h, s.grid);
+      const settled = followZoom != null && (
+        Math.abs(nextPose.distance - restDistance) <= 0.05 ||
+        // Orbit Follow never pulls out a player who was already closer.
+        (!chasing && followZoom === 'in' && nextPose.distance < restDistance)
+      );
+      applyPose(nextPose);
+      if (settled) {
+        followZoom = null;
+        reportZoomState();
       }
+    } else if (follow) {
+      followZoom = null;
     }
 
     const { pose: currentPose, zoom: currentZoom, cellPx } = cameraMetrics(s);
@@ -2450,6 +2602,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     }
     applyWorldLayersSnapshot(worldSnap);
     applySelectionOverlay(s, agentSnap, selId, cellPx);
+    updateHover(s, agentSnap, selId, currentZoom, cellPx, now);
     billboardLabels.update(s, palette, vf, cellPx);
 
     bloom.render();
@@ -2515,26 +2668,33 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       bloom.setEnabled(enabled);
       cameraDirty = true;
     },
+    setFollowMode(mode: FollowMode) {
+      followMode = mode;
+      cameraDirty = true;
+    },
     zoomBy(factor: number) {
       const s = simRef.current;
       if (!s || factor <= 0) return;
-      followZoomIn = false;
-      const pose = getCurrentPose();
+      followZoom = null;
+      const pose = transition ?? getCurrentPose();
       const { minDistance, maxDistance } = distanceBounds3d(size.w, size.h, s.grid);
       const nextDist = Math.min(maxDistance, Math.max(minDistance, pose.distance / factor));
+      if (transition) {
+        transition = { ...transition, distance: nextDist };
+        return;
+      }
       applyPose({ ...pose, distance: nextDist });
       reportZoomState();
     },
     fit() {
       const s = simRef.current;
       if (!s) return;
-      followZoomIn = false;
-      applyPose(fitCamera3d(size.w, size.h, s.grid));
-      reportZoomState();
+      followZoom = null;
+      moveCamera(fitCamera3d(size.w, size.h, s.grid));
     },
     getCamera2D(): Camera {
       const s = simRef.current ?? sim0;
-      const pose = getCurrentPose();
+      const pose = transition ?? getCurrentPose();
       const fitDist = fitDistance3d(size.w, size.h, s.grid);
       return camera3dTo2d(
         { ...pose, distance: Math.min(fitDist, pose.distance) },

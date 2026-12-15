@@ -4,15 +4,20 @@ import {
   CanvasTexture,
   CircleGeometry,
   ConeGeometry,
+  CustomBlending,
   CylinderGeometry,
   DodecahedronGeometry,
   Float32BufferAttribute,
+  MaxEquation,
+  MeshBasicMaterial,
   NoColorSpace,
   OctahedronGeometry,
   RepeatWrapping,
+  RingGeometry,
 } from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { cellHash } from './sceneController';
+import { SCENT_SHIMMER_MAX, SCENT_SHIMMER_MIN } from './worldLayers';
 
 /**
  * Diorama 3D procedural assets, made locally at runtime with zero network fetches: tileable roughness/normal
@@ -405,4 +410,73 @@ export function createHeadlampConeGeometry(): BufferGeometry {
   fan.computeVertexNormals();
   fan.computeBoundingSphere();
   return fan;
+}
+
+/** The hover reticle: a flat ring of four arcs at unit radius, lighter than the closed ring of a selection. */
+export function createHoverReticleGeometry(): BufferGeometry {
+  const quarter = Math.PI / 2;
+  const gap = 0.36;
+  const arcs = [0, 1, 2, 3].map((k) => new RingGeometry(0.94, 1.01, 10, 1, k * quarter + gap / 2, quarter - gap));
+  const ring = mergeGeometries(arcs);
+  for (const arc of arcs) arc.dispose();
+  ring.rotateX(-quarter);
+  return ring;
+}
+
+/** Side of one scent tile in Tactical 3D, in cells. */
+export const SCENT_TILE = 0.86;
+/** Diorama 3D scales scent tiles up by this, so neighbouring soft spots run together into a ribbon. */
+export const SCENT_RIBBON_SCALE = 2.4;
+
+/** Per-frame inputs of the scent material. */
+export interface ScentUniforms {
+  /** 0 draws flat Tactical 3D tiles, 1 draws soft, shimmering Diorama 3D ribbons. */
+  ribbon: { value: number };
+  /** Seconds of unpaused animation. */
+  time: { value: number };
+}
+
+/**
+ * Fleet scent trail Signals, for both 3D presets. Max, not additive: a trail brightens the ground to its own colour
+ * but never sums past it, so trails stay faithful to the palette and can never cross the Selective Bloom threshold
+ * in the half-float target. The ribbon shimmer drifts without a direction, since scent itself carries none.
+ */
+export function createScentMaterial(uniforms: ScentUniforms): MeshBasicMaterial {
+  const mat = new MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    blending: CustomBlending,
+    blendEquation: MaxEquation,
+    depthWrite: false,
+    fog: false,
+  });
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.scentRibbon = uniforms.ribbon;
+    shader.uniforms.scentTime = uniforms.time;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec2 vScentTile;\nvarying vec2 vScentGround;')
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+vScentTile = position.xz / ${(SCENT_TILE / 2).toFixed(4)};
+#ifdef USE_INSTANCING
+vScentGround = (instanceMatrix * vec4(position, 1.0)).xz;
+#endif`,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        '#include <common>\nvarying vec2 vScentTile;\nvarying vec2 vScentGround;\nuniform float scentRibbon;\nuniform float scentTime;',
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+float scentEdge = 1.0 - smoothstep(0.42, 1.0, length(vScentTile));
+float scentWave = 0.5 + 0.25 * (sin(vScentGround.x * 1.9 + scentTime * 1.7) + sin(vScentGround.y * 2.3 - scentTime * 1.3));
+float scentShimmer = mix(${SCENT_SHIMMER_MIN.toFixed(2)}, ${SCENT_SHIMMER_MAX.toFixed(2)}, scentWave);
+diffuseColor.rgb *= mix(1.0, scentEdge * scentShimmer, scentRibbon);`,
+      );
+  };
+  mat.customProgramCacheKey = () => 'scent-v1';
+  return mat;
 }
