@@ -1,10 +1,11 @@
 import { cfgOf, reach, vision } from '../sim';
 import type { Sim } from '../sim';
+import { lerpAngle } from './agentMirror';
 import type { AgentFrameSnapshot, ProjectedAgent } from './agentMirror';
 import {
   CAMERA_FOV_DEG,
   cellToWorld,
-  clampCamera3d,
+  clampWithCloseLimit,
   distanceBounds3d,
   fitDistance3d,
 } from './sceneController';
@@ -16,6 +17,25 @@ export const CLICK_DRAG_PX = 4;
 export const FOLLOW_ZOOM = 2.5;
 /** Exponential smoothing rate (per second) for 3D Follow camera tracking. */
 const FOLLOW_SMOOTH_RATE = 10;
+
+/** Chase Cam orbit distance in cells: at its tilt, about 6.5 cells behind the Agent along the ground. */
+export const CHASE_DISTANCE = 8;
+const CHASE_POLAR = (55 * Math.PI) / 180;
+/** Critically damped turn rate (per second): slow enough that 90 degree grid turns stay comfortable. */
+const CHASE_TURN_RATE = 2;
+/** Exponential smoothing rate (per second) for the Chase Cam's position, tilt and distance. */
+const CHASE_SMOOTH_RATE = 4;
+/** The furthest the Chase Cam may trail the Agent's own position once it has caught up, in cells. */
+const CHASE_MAX_LAG = 1.5;
+
+/** Exponential smoothing rate (per second) for one-off camera moves: Fit and minimap jumps. */
+const TRANSITION_RATE = 6;
+/** How close, in cells and in radians, a one-off move gets before it lands on its goal. */
+const TRANSITION_EPS = 0.05;
+const TRANSITION_EPS_RAD = 0.002;
+
+/** How Follow frames the Agent in Diorama 3D; Tactical 3D always orbits. */
+export type FollowMode = 'orbit' | 'chase';
 
 /** Ground-plane world coordinates (y = 0, centered on the map grid). */
 export interface WorldPoint2D {
@@ -44,6 +64,11 @@ export interface SelectionOverlayState {
   radioRadius: number | null;
   /** Centered 3D world position of the Agent's active Ore deposit target, or null. */
   target: WorldPoint2D | null;
+}
+
+/** Selection and hover ring radius in cells, never under 6 px on screen. */
+function ringRadius(cellPx: number): number {
+  return Math.max(0.7, 6 / Math.max(cellPx, 1e-6));
 }
 
 /** Look up a visible Agent in the Read-Only Mirror snapshot by ID. */
@@ -120,11 +145,41 @@ export function computeSelectionOverlay(
     agentId: sel.id,
     wx: projected.wx,
     wz: projected.wz,
-    ringRadius: Math.max(0.7, 6 / Math.max(cellPx, 1e-6)),
+    ringRadius: ringRadius(cellPx),
     visionRadius: vision(sel),
     radioRadius,
     target,
   };
+}
+
+export interface HoverReticle extends WorldPoint2D {
+  radius: number;
+}
+
+/** The ring under the Agent a click would pick. None for the selected Agent, which already has its own. */
+export function computeHoverReticle(
+  snapshot: Pick<AgentFrameSnapshot, 'agents' | 'count'>,
+  hoveredId: number | null,
+  selectedId: number | null,
+  cellPx: number,
+): HoverReticle | null {
+  if (hoveredId === selectedId) return null;
+  const a = findProjectedAgent(snapshot, hoveredId);
+  return a && { wx: a.wx, wz: a.wz, radius: ringRadius(cellPx) };
+}
+
+/**
+ * What moves the camera right now. Chase needs Follow, Diorama 3D and an Agent in view; without the last two it
+ * falls back to Orbit Follow, keeping the player's Chase choice for when they return.
+ */
+export function resolveCameraMode(state: {
+  diorama: boolean;
+  follow: boolean;
+  followMode: FollowMode;
+  hasTarget: boolean;
+}): 'free' | FollowMode {
+  if (!state.follow) return 'free';
+  return state.followMode === 'chase' && state.diorama && state.hasTarget ? 'chase' : 'orbit';
 }
 
 export interface FollowStepOptions {
@@ -134,6 +189,8 @@ export interface FollowStepOptions {
   grid: GridSize;
   /** When true, also ease orbit distance down toward the tactical follow distance if currently further out. */
   zoomIn?: boolean;
+  /** When true, also ease back out to the tactical follow distance if closer, as after a Chase Cam ride. */
+  zoomOut?: boolean;
   fovDeg?: number;
 }
 
@@ -158,7 +215,7 @@ export function stepFollowCamera3d(
   target: WorldPoint2D,
   options: FollowStepOptions,
 ): Camera3DPose {
-  const { dtSec, width, height, grid, zoomIn = false, fovDeg = CAMERA_FOV_DEG } = options;
+  const { dtSec, width, height, grid, zoomIn = false, zoomOut = false, fovDeg = CAMERA_FOV_DEG } = options;
   if (dtSec <= 0) return pose;
 
   const alpha = 1 - Math.exp(-FOLLOW_SMOOTH_RATE * dtSec);
@@ -166,18 +223,108 @@ export function stepFollowCamera3d(
   const targetZ = pose.targetZ + (target.wz - pose.targetZ) * alpha;
 
   let distance = pose.distance;
-  if (zoomIn) {
+  if (zoomIn || zoomOut) {
     const followDist = followDistance3d(width, height, grid, fovDeg);
-    if (distance > followDist) {
+    if (distance > followDist ? zoomIn : zoomOut) {
       distance += (followDist - distance) * alpha;
     }
   }
 
-  return clampCamera3d(
+  return clampWithCloseLimit(
     { targetX, targetZ, distance, polar: pose.polar, azimuth: pose.azimuth },
     width,
     height,
     grid,
     fovDeg,
   );
+}
+
+/** Ease one frame toward `goal`, turning the short way round. Returns `goal` itself on arrival. */
+export function stepCameraTransition(pose: Camera3DPose, goal: Camera3DPose, dtSec: number): Camera3DPose {
+  if (dtSec <= 0) return pose;
+  const left = Math.exp(-TRANSITION_RATE * dtSec);
+  const azimuth = lerpAngle(pose.azimuth, goal.azimuth, 1 - left);
+  const next = {
+    targetX: goal.targetX + (pose.targetX - goal.targetX) * left,
+    targetZ: goal.targetZ + (pose.targetZ - goal.targetZ) * left,
+    distance: goal.distance + (pose.distance - goal.distance) * left,
+    polar: goal.polar + (pose.polar - goal.polar) * left,
+    azimuth,
+  };
+  const arrived =
+    Math.hypot(next.targetX - goal.targetX, next.targetZ - goal.targetZ) < TRANSITION_EPS &&
+    Math.abs(next.distance - goal.distance) < TRANSITION_EPS &&
+    Math.abs(next.polar - goal.polar) < TRANSITION_EPS_RAD &&
+    Math.abs(lerpAngle(0, goal.azimuth - azimuth, 1)) < TRANSITION_EPS_RAD;
+  return arrived ? goal : next;
+}
+
+export interface ChaseStepOptions {
+  dtSec: number;
+  width: number;
+  height: number;
+  grid: GridSize;
+  /** False while the player is turning the view by hand: the camera keeps its angles and only tracks. */
+  steer?: boolean;
+  /** False once the player has picked a distance with the wheel or zoom buttons, which is then kept. */
+  zoom?: boolean;
+}
+
+/**
+ * Ride-along Chase Cam: trails behind the followed Agent's heading at a low tilt. Turns are critically damped, so
+ * the view eases into and out of them, and position lag is capped, so a fast Agent at 16x never leaves the frame.
+ * Holds only its own damping state; reset it whenever the chase ends.
+ */
+export class ChaseCamera3D {
+  private agentId: number | null = null;
+  private turnVelocity = 0;
+  /** How far behind the Agent the camera may be right now: the gap when the chase began, closing to CHASE_MAX_LAG. */
+  private maxLag = 0;
+
+  reset(): void {
+    this.agentId = null;
+    this.turnVelocity = 0;
+  }
+
+  step(
+    pose: Camera3DPose,
+    target: Pick<ProjectedAgent, 'id' | 'wx' | 'wz' | 'yaw'>,
+    options: ChaseStepOptions,
+  ): Camera3DPose {
+    const { dtSec, width, height, grid, steer = true, zoom = true } = options;
+    if (dtSec <= 0) return pose;
+
+    const gapX = target.wx - pose.targetX;
+    const gapZ = target.wz - pose.targetZ;
+    const gap = Math.hypot(gapX, gapZ);
+    if (target.id !== this.agentId) {
+      this.agentId = target.id;
+      this.maxLag = gap;
+    }
+    const decay = Math.exp(-CHASE_SMOOTH_RATE * dtSec);
+    this.maxLag = CHASE_MAX_LAG + Math.max(0, this.maxLag - CHASE_MAX_LAG) * decay;
+    const left = gap > 0 ? Math.min(decay, this.maxLag / gap) : 0;
+
+    let { polar, azimuth, distance } = pose;
+    if (steer) {
+      // Yaw 0 faces +X and azimuth 0 stands to the south (+Z), so directly behind is a quarter turn back.
+      const offset = lerpAngle(0, azimuth - (target.yaw - Math.PI / 2), 1);
+      const pull = (this.turnVelocity + CHASE_TURN_RATE * offset) * dtSec;
+      const turnDecay = Math.exp(-CHASE_TURN_RATE * dtSec);
+      this.turnVelocity = (this.turnVelocity - CHASE_TURN_RATE * pull) * turnDecay;
+      azimuth += (offset + pull) * turnDecay - offset;
+      polar = CHASE_POLAR + (polar - CHASE_POLAR) * decay;
+    } else {
+      this.turnVelocity = 0;
+    }
+    if (zoom) distance = CHASE_DISTANCE + (distance - CHASE_DISTANCE) * decay;
+
+    // The map's own zoom limit stands further out than the chase distance, so only the other bounds apply.
+    return clampWithCloseLimit(
+      { targetX: target.wx - gapX * left, targetZ: target.wz - gapZ * left, distance: Math.max(CHASE_DISTANCE, distance), polar, azimuth },
+      width,
+      height,
+      grid,
+    );
+  }
 }

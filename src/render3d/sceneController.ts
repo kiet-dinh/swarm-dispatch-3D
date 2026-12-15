@@ -243,6 +243,18 @@ export function clampCamera3d(
   };
 }
 
+/** `clampCamera3d`, but a camera already closer than the map's zoom limit, as after a Chase Cam ride, stays there. */
+export function clampWithCloseLimit(
+  pose: Camera3DPose,
+  width: number,
+  height: number,
+  grid: GridSize,
+  fovDeg = CAMERA_FOV_DEG,
+): Camera3DPose {
+  const bounded = clampCamera3d(pose, width, height, grid, fovDeg);
+  return { ...bounded, distance: Math.min(bounded.distance, pose.distance) };
+}
+
 /** Convert a 2D camera into a matching 3D camera pose preserving center and zoom. */
 export function camera2dTo3d(
   cam: Camera,

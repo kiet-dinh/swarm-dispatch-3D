@@ -1,7 +1,7 @@
 import { fleetLetter, played, rivalFleet } from '../sim';
 import type { Deposit, Sim } from '../sim';
 import { minimapRect } from '../render/camera';
-import { CAMERA_FOV_DEG, cellToWorld, clampCamera3d, worldToCell } from './sceneController';
+import { CAMERA_FOV_DEG, cellToWorld, clampWithCloseLimit, worldToCell } from './sceneController';
 import type { Camera3DPose, GridSize } from './sceneController';
 import { DETAIL_CELL_PX } from './worldLayers';
 
@@ -155,7 +155,7 @@ export function applyMinimapJump(
   grid: GridSize,
   fovDeg = CAMERA_FOV_DEG,
 ): Camera3DPose {
-  return clampCamera3d(
+  return clampWithCloseLimit(
     { ...pose, targetX: target.worldX, targetZ: target.worldZ },
     width,
     height,

@@ -2,14 +2,28 @@ import { PING_TICKS, TPS, cfgOf, player, reach, rivalFleet } from '../sim';
 import type { Agent, Deposit, Fleet, Sim } from '../sim';
 import type { Speed } from '../game/frame';
 import { isSnappedSpeed } from './agentMirror';
+import { cellHash } from './sceneController';
 
-/** Color slot identifiers packed into `scentData` so hot loops stay allocation-free. */
 /** A radio ping ring's opacity when fresh, as 2D draws it; it fades to 0 over the ping's life. */
 export const RADIO_PING_PEAK_OPACITY = 0.55;
 
+/** Color slot identifiers packed into `scentData` so hot loops stay allocation-free. */
 export const SCENT_COLOR_TRAIL = 0;
 export const SCENT_COLOR_FLEET_B = 1;
 export const SCENT_COLOR_DANGER = 2;
+
+/**
+ * Diorama 3D scent shimmer: a trail's brightness swings between these shares of its own intensity. At the crest
+ * the strongest trail still stays within its Fleet color, so it never crosses the Selective Bloom threshold.
+ */
+export const SCENT_SHIMMER_MIN = 0.7;
+export const SCENT_SHIMMER_MAX = 1.3;
+
+/** Where Diorama 3D Beacon arcs start and end: the top of a planted Beacon. */
+export const BEACON_ARC_Y = 0.85;
+const BEACON_ARC_MAX_RISE = 2.6;
+/** Travelling pulse speed along a Beacon link, in cells a second. */
+const BEACON_PULSE_SPEED = 4;
 
 export const DETAIL_CELL_PX = 7;
 
@@ -102,9 +116,27 @@ export interface ProjectedBeaconLink {
   radioActive: boolean;
   opacity: number;
   color: string;
+  /** Diorama 3D: how high the arc's middle stands above its ends. */
+  rise: number;
+  /** Diorama 3D: 0..1, how far along the travelling pulse is (frozen on Pause); null when the link is not live. */
+  pulse: number | null;
+}
+
+/** A point at `t` (0..1) along a Beacon link's parabolic arc, written to `out`. */
+export function beaconArcPoint<P extends { x: number; y: number; z: number }>(
+  link: Pick<ProjectedBeaconLink, 'x1' | 'z1' | 'x2' | 'z2' | 'rise'>,
+  t: number,
+  out: P,
+): P {
+  out.x = link.x1 + (link.x2 - link.x1) * t;
+  out.y = BEACON_ARC_Y + 4 * link.rise * t * (1 - t);
+  out.z = link.z1 + (link.z2 - link.z1) * t;
+  return out;
 }
 
 export interface WorldLayersSnapshot {
+  /** Seconds of unpaused 1x-16x animation, for crystal, scent and pulse motion. */
+  ambientSec: number;
   /** Packed [wx, wz, alpha, colorSlot, ...] for Fleet scent trail Signals. */
   scentData: Float32Array;
   scentCount: number;
@@ -223,7 +255,7 @@ export class WorldLayers3D {
   private depositPerimeterPool: ProjectedDepositPerimeter[] = [];
   private oreChunkData = new Float32Array(0);
   private crystalPool: ProjectedCrystal[] = [];
-  /** Seconds of unpaused animation, for crystal shimmer. */
+  /** Seconds of unpaused 1x-16x animation. */
   private ambientSec = 0;
   private radioPingPool: ProjectedRadioPing[] = [];
   private beaconLinkPool: ProjectedBeaconLink[] = [];
@@ -584,7 +616,7 @@ export class WorldLayers3D {
 
         let slot = this.beaconLinkPool[beaconLinkCount];
         if (!slot) {
-          slot = { x1: 0, z1: 0, x2: 0, z2: 0, fleet: 0, radioActive: true, opacity: 0.45, color: palette.beacon };
+          slot = { x1: 0, z1: 0, x2: 0, z2: 0, fleet: 0, radioActive: true, opacity: 0.45, color: palette.beacon, rise: 0, pulse: null };
           this.beaconLinkPool.push(slot);
         }
         slot.x1 = a.x + 0.5 - halfW;
@@ -595,11 +627,18 @@ export class WorldLayers3D {
         slot.radioActive = radioActive;
         slot.opacity = opacity;
         slot.color = palette.beacon;
+        const length = Math.max(1, Math.hypot(dx, dy));
+        slot.rise = Math.min(BEACON_ARC_MAX_RISE, 0.5 + 0.12 * length);
+        // Offset by the Beacons' own cells, so links do not pulse in step and none jumps when others come or go.
+        slot.pulse = radioActive
+          ? ((this.ambientSec * BEACON_PULSE_SPEED) / length + cellHash(a.x + b.x, a.y + b.y, 11)) % 1
+          : null;
         beaconLinkCount++;
       }
     }
 
     return {
+      ambientSec: this.ambientSec,
       scentData: this.scentData,
       scentCount: scentOffset / 4,
       wearData: this.wearData,
