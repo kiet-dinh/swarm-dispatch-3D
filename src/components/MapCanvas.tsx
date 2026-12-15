@@ -165,8 +165,11 @@ export function MapCanvas({
     let palette: Palette = readPalette(canvas);
 
     const resize = () => {
+      // Opening 3D removes the canvas a moment before this effect is cleaned up, and the observer can fire between.
+      const wrap = canvas.parentElement;
+      if (!wrap) return;
       const g = simRef.current!.grid;
-      const w = canvas.parentElement!.clientWidth || 800;
+      const w = wrap.clientWidth || 800;
       const h = (w * g.h) / g.w;
       const dpr = window.devicePixelRatio || 1;
       sizeRef.current = { w, h };
