@@ -1322,7 +1322,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const dangerColor = new Color(palette.danger);
   const flashColor = new Color(0xffffff);
   const goldColor = new Color('#ffd76a');
-  const sparkColor = new Color(palette.ore).lerp(goldColor, 0.45);
+  const sparkColor = new Color();
+  const setSparkColor = (ore: string) => sparkColor.set(ore).lerp(goldColor, 0.45);
   const scratchAlong = new Vector3();
   const scratchAcross = new Vector3();
   const scratchEuler = new Euler(0, 0, 0, 'YXZ');
@@ -1947,7 +1948,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     trailColor.set(p.trail);
     fleetBColor.set(p.fleetB);
     dangerColor.set(p.danger);
-    sparkColor.set(p.ore).lerp(goldColor, 0.45);
+    setSparkColor(p.ore);
     if (dio) {
       dio.groundMat.color.set(p.ground);
       dio.rockMat.color.set(p.rock);

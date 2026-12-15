@@ -154,6 +154,30 @@ describe('CosmeticPhysics3D mech suspension', () => {
     expect(fast).toBeCloseTo(slow, 5);
   });
 
+  it('holds its lean through the hops and rests of a steady walk, and squats only once it stops', () => {
+    // As the mirror shows a mech at 1x: one cell in one tick, then two ticks at rest, 12 times over; then it stops.
+    const tick = 6;
+    const at = (k: number) => {
+      const step = Math.min(12, Math.floor(k / (3 * tick)));
+      return step === 12 ? 12 : step + Math.min(1, (k % (3 * tick)) / tick);
+    };
+    const run = drive((k) => [at(k), 0, 0], 330);
+    const cruise = run.slice(60, 210);
+    for (const p of cruise) {
+      expect(p.heave).toBeCloseTo(0, 2);
+      expect(p.pitch).toBeLessThan(-0.02);
+    }
+    expect(Math.min(...run.slice(216).map((p) => p.heave))).toBeLessThan(-0.03);
+    expect(run[329].heave).toBeCloseTo(0, 2);
+  });
+
+  it('banks as far through one turn at 16x as at 1x', () => {
+    const peak = (frames: number, speed: Speed) =>
+      Math.min(...drive((k) => [0, 0, Math.min(1, k / frames) * (Math.PI / 4)], 40, speed).map((p) => p.roll));
+    expect(peak(6, 1)).toBeLessThan(-0.05);
+    expect(peak(1, 16) / peak(6, 1)).toBeGreaterThan(0.8);
+  });
+
   it('freezes mid-lean on Pause and is level again at 64x and Max', () => {
     const sim = simOf('first-light');
     const physics = new CosmeticPhysics3D();
@@ -231,13 +255,17 @@ describe('CosmeticPhysics3D cave-in rockfalls', () => {
     const sim = simOf('contested-ground');
     const rival = sim.fleets.findIndex((f) => f.opponent);
     const cell = openCell(sim, (i) => Boolean(sim.fleets[rival].seen[i]) && !sim.fleets[0].seen[i]);
-    for (const [viewFleet, falls] of [[0, false], [rival, true]] as const) {
+    const fallIn = (viewFleet: number) => {
       const physics = new CosmeticPhysics3D();
       physics.update(sim, NOBODY, { ...FRAME, viewFleet });
       caveIn(sim, cell);
-      expect(physics.update(sim, NOBODY, { ...FRAME, viewFleet }).solids.activeCount > 0).toBe(falls);
-      expect(physics.update(sim, NOBODY, { ...FRAME, viewFleet: 0, running: false }).solids.activeCount).toBe(0);
-    }
+      return { physics, solids: physics.update(sim, NOBODY, { ...FRAME, viewFleet }).solids };
+    };
+    expect(fallIn(0).solids.activeCount).toBe(0);
+    const { physics, solids } = fallIn(rival);
+    expect(solids.activeCount).toBeGreaterThan(0);
+    physics.update(sim, NOBODY, { ...FRAME, viewFleet: 0, running: false });
+    expect(solids.activeCount).toBe(0);
   });
 
   it('hangs chunks in mid-air on Pause, and clears them at once at 64x and Max', () => {
@@ -262,7 +290,20 @@ describe('CosmeticPhysics3D cave-in rockfalls', () => {
     }
   });
 
-  it('stays within 512 solid and 512 soft particles however much falls at once', () => {
+  it('lets what is in the air land once the run is over, rather than hanging there', () => {
+    const sim = simOf('shifting-ground');
+    const physics = new CosmeticPhysics3D();
+    physics.update(sim, NOBODY, FRAME);
+    caveIn(sim, openCell(sim, (i) => sim.shown[i] === 1));
+    const { solids, motes } = physics.update(sim, NOBODY, FRAME);
+    expect(solids.activeCount).toBeGreaterThan(0);
+    sim.tick = sim.limit;
+    sim.over = 'lose';
+    for (let t = 0; t < 6000; t += 16) physics.update(sim, NOBODY, { ...FRAME, running: false });
+    expect(solids.activeCount + motes.activeCount).toBe(0);
+  });
+
+  it('stays within 512 solid particles however much falls at once', () => {
     const sim = simOf('shifting-ground');
     const physics = new CosmeticPhysics3D();
     physics.update(sim, NOBODY, FRAME);
@@ -274,10 +315,7 @@ describe('CosmeticPhysics3D cave-in rockfalls', () => {
       fell++;
     }
     expect(fell).toBe(200);
-    const { solids, motes } = physics.update(sim, NOBODY, FRAME);
-    expect(solids.capacity).toBe(512);
-    expect(motes.capacity).toBe(512);
-    expect(solids.activeCount).toBe(512);
+    expect(physics.update(sim, NOBODY, FRAME).solids.activeCount).toBe(512);
   });
 });
 
@@ -313,6 +351,23 @@ describe('CosmeticPhysics3D work particles', () => {
       return dug;
     });
     expect(n).toBeGreaterThan(0);
+  });
+
+  it('throws the fragments away from the Rubble it digs, whichever way the Digger faces', () => {
+    const sim = simOf('shifting-ground');
+    const digger = sim.agents.find((a) => a.role === 'digger')!;
+    for (const heading of [0, 2, 4, 6]) {
+      const physics = new CosmeticPhysics3D();
+      digger.heading = heading;
+      digger.load = 0;
+      physics.update(sim, NOBODY, FRAME);
+      digger.load = 1;
+      digger.from = sim.grid.idx(digger.x + 1, digger.y); // Rubble to the east, so fragments fly west.
+      sim.tick++;
+      const { solids } = physics.update(sim, NOBODY, FRAME);
+      expect(solids.activeCount).toBeGreaterThan(0);
+      for (let i = 0; i < solids.activeCount; i++) expect(solids.vx[i]).toBeLessThan(0);
+    }
   });
 
   it('throws Ore sparks when a Hauler mines a load', () => {
@@ -381,6 +436,25 @@ describe('CosmeticPhysics3D storm', () => {
     expect(at(1).storm).toBeCloseTo(1, 2);
     expect(at(0.85).streaks).toBeGreaterThan(0);
     expect(at(1).streaks).toBeGreaterThan(at(0.85).streaks);
+  });
+
+  it('never carries wind on over unseen ground or off the map', () => {
+    const sim = simOf('first-light');
+    const { w, h } = sim.grid;
+    for (let i = 0; i < sim.grid.size; i++) sim.shown[i] = i % w < w / 2 ? 1 : 0;
+    sim.tick = sim.limit - 1;
+    const physics = new CosmeticPhysics3D();
+    let most = 0;
+    for (let k = 0; k < 200; k++) {
+      const { motes } = physics.update(sim, NOBODY, FRAME);
+      most = Math.max(most, motes.activeCount);
+      for (let i = 0; i < motes.capacity; i++) {
+        if (motes.life[i] <= 0) continue;
+        expect(motes.x[i]).toBeLessThan(0);
+        expect(Math.abs(motes.z[i])).toBeLessThanOrEqual(h / 2);
+      }
+    }
+    expect(most).toBeGreaterThan(0);
   });
 
   it('raises no wind over unseen ground, and neither wind nor fog at 64x and Max', () => {

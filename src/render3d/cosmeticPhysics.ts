@@ -1,8 +1,8 @@
-import type { Speed } from '../game/frame';
 import { DIG } from '../sim';
 import type { Sim } from '../sim';
 import { headingToYaw, isSnappedSpeed, lerpAngle } from './agentMirror';
-import type { AgentFrameSnapshot, ProjectedAgent } from './agentMirror';
+import type { AgentFrameSnapshot, AgentMirrorUpdateOptions, ProjectedAgent } from './agentMirror';
+import { resolveViewVisibility } from './hudAndLabels';
 
 /** Solid particle kinds. */
 export const ROCK_CHUNK = 0;
@@ -164,8 +164,16 @@ export function stepSpring(spring: Spring, target: number, omega: number, dt: nu
 }
 
 const SUSPENSION_OMEGA = 12;
-/** How fast the measured speed and turn rate follow the mirror's tick-by-tick steps, per second. */
-const MOTION_FOLLOW = 10;
+/**
+ * An Agent crosses a cell in one tick and then rests out its stride. Only a rest longer than the slowest stride,
+ * in seconds at 1x, is a stop; at fast speeds it is never less than a few frames.
+ */
+const STRIDE_REST_S = 0.55;
+const MIN_REST_S = 0.07;
+/** How fast a mech gets up to its stride and out of it, per second. */
+const DRIVE_OMEGA = 8;
+/** How fast the measured turn rate follows the mirror's tick-by-tick steps, per second. */
+const TURN_FOLLOW = 10;
 const MAX_LEAN = 0.2;
 const MAX_BANK = 0.24;
 const MAX_SQUAT = 0.07;
@@ -184,8 +192,12 @@ interface MechEntry {
   x: number;
   z: number;
   yaw: number;
-  /** Smoothed forward speed and turn rate, per second at 1x. */
-  forward: number;
+  /** Seconds since it last moved, and which way it then went: 1 forward, -1 backward, 0 at rest. */
+  rest: number;
+  way: number;
+  /** Share of its full stride it is moving at; the spring's rate is its acceleration. */
+  drive: Spring;
+  /** Smoothed turn rate, in radians per second. */
   turn: number;
   /** Ground covered and time passed since its last dust mote. */
   trod: number;
@@ -193,14 +205,6 @@ interface MechEntry {
   pitch: Spring;
   roll: Spring;
   heave: Spring;
-}
-
-export interface CosmeticPhysicsOptions {
-  /** Frame delta time in milliseconds. */
-  dtMs: number;
-  speed: Speed;
-  running: boolean;
-  viewFleet: number | null;
 }
 
 export interface CosmeticPhysicsFrame {
@@ -218,6 +222,9 @@ export interface CosmeticPhysicsFrame {
 const MAX_STEP_S = 1 / 60;
 /** Longest frame the physics follows; after a longer gap it carries on from where it was. */
 const MAX_FRAME_S = 0.1;
+
+/** Height at which a chunk comes to rest on a cell's Rubble. */
+const restHeight = (s: Sim, i: number) => RUBBLE_REST_Y * Math.min(1, s.rubble[i] / DIG.cellCap);
 
 const clamp = (v: number, most: number) => Math.max(-most, Math.min(most, v));
 
@@ -270,7 +277,7 @@ export class CosmeticPhysics3D {
     return (this.rand() * 2 - 1) * most;
   }
 
-  update(s: Sim, snapshot: AgentFrameSnapshot, options: CosmeticPhysicsOptions): CosmeticPhysicsFrame {
+  update(s: Sim, snapshot: AgentFrameSnapshot, options: AgentMirrorUpdateOptions): CosmeticPhysicsFrame {
     const { speed } = options;
     if (this.suspension.length < snapshot.count * 3) {
       this.suspension = new Float32Array(Math.ceil(snapshot.count * 1.5) * 3);
@@ -294,8 +301,9 @@ export class CosmeticPhysics3D {
       this.solids.clear();
       this.motes.clear();
     }
-    const seen = (options.viewFleet == null ? null : s.fleets[options.viewFleet]?.seen) ?? s.shown;
-    const active = options.running && !s.over;
+    const { seen } = resolveViewVisibility(s, options.viewFleet);
+    // Pause holds everything in mid-air; the end of a run lets it land.
+    const active = options.running || Boolean(s.over);
     const dt = active ? Math.min(MAX_FRAME_S, Math.max(0, options.dtMs / 1000)) : 0;
     this.frameNo++;
     for (let i = 0; i < snapshot.count; i++) this.stepMech(snapshot.agents[i], i * 3, dt, speed, s, seen);
@@ -305,9 +313,11 @@ export class CosmeticPhysics3D {
         stepParticles(this.solids, dt / steps, this.onLand);
         stepParticles(this.motes, dt / steps);
       }
+      this.keepToSeen(this.solids, s, seen);
+      this.keepToSeen(this.motes, s, seen);
     }
     this.frame.storm = s.limit > 0 ? Math.min(1, Math.max(0, (s.tick / s.limit - STORM_FROM) / (1 - STORM_FROM))) : 0;
-    if (dt > 0) this.blow(s, seen, dt);
+    if (dt > 0 && !s.over) this.blow(s, seen, dt);
     const shown = active && s.tick - this.tick <= MAX_TICK_JUMP ? seen : null;
     if (s.terrainV !== this.terrainV) this.readTerrain(s, shown);
     if (s.tick !== this.tick) this.readWork(s, shown);
@@ -318,6 +328,17 @@ export class CosmeticPhysics3D {
     if (this.solids.kind[i] !== ROCK_CHUNK) return;
     this.puff(this.solids.x[i], this.solids.y[i], this.solids.z[i], 2.6 * this.solids.size[i]);
   };
+
+  /** Drop particles that have drifted over ground not in `seen`, or off the map. */
+  private keepToSeen(ring: ParticleRing, s: Sim, seen: Uint8Array): void {
+    const { w, h } = s.grid;
+    for (let i = 0; i < ring.capacity; i++) {
+      if (ring.life[i] <= 0) continue;
+      const x = Math.floor(ring.x[i] + w / 2);
+      const y = Math.floor(ring.z[i] + h / 2);
+      if (!s.grid.inBounds(x, y) || !seen[s.grid.idx(x, y)]) ring.life[i] = 0;
+    }
+  }
 
   private puff(x: number, y: number, z: number, size: number): void {
     const i = this.motes.spawn(DUST_MOTE, x, y + 0.08, z, 0.6 + 0.5 * this.rand());
@@ -342,7 +363,7 @@ export class CosmeticPhysics3D {
       if (units <= 0 || !seen?.[i]) continue;
       const wx = (i % w) + 0.5 - w / 2;
       const wz = Math.floor(i / w) + 0.5 - h / 2;
-      const rest = RUBBLE_REST_Y * Math.min(1, s.rubble[i] / DIG.cellCap);
+      const rest = restHeight(s, i);
       for (let k = Math.min(ROCKFALL_CHUNKS, units); k > 0; k--) {
         this.chunk(wx + this.spread(0.36), 2 + 1.8 * this.rand(), wz + this.spread(0.36), rest, 0.1 + 0.1 * this.rand());
       }
@@ -368,12 +389,17 @@ export class CosmeticPhysics3D {
         const wx = a.x + 0.5 - w / 2;
         const wz = a.y + 0.5 - h / 2;
         if (a.carry > was.carry) this.sparks(wx, wz, MINING_SPARKS);
-        if (a.load > was.load) this.fragments(wx, wz, headingToYaw(a.heading), DIG_FRAGMENTS);
+        if (a.load > was.load) {
+          // Toward the Rubble it took; a Digger does not always turn to face it.
+          const gx = a.from >= 0 ? (a.from % w) - a.x : 0;
+          const gy = a.from >= 0 ? Math.floor(a.from / w) - a.y : 0;
+          this.fragments(wx, wz, gx || gy ? Math.atan2(-gy, gx) : headingToYaw(a.heading), DIG_FRAGMENTS);
+        }
       }
       if (!a.load && was.load && a.dropped >= 0 && seen?.[a.dropped]) {
         const x = (a.dropped % w) + 0.5 - w / 2;
         const z = Math.floor(a.dropped / w) + 0.5 - h / 2;
-        const rest = RUBBLE_REST_Y * Math.min(1, s.rubble[a.dropped] / DIG.cellCap);
+        const rest = restHeight(s, a.dropped);
         for (let n = Math.min(DUMP_CHUNKS, was.load); n > 0; n--) {
           this.chunk(x + this.spread(0.25), 0.8 + 0.3 * this.rand(), z + this.spread(0.25), rest, 0.07 + 0.06 * this.rand());
         }
@@ -420,7 +446,7 @@ export class CosmeticPhysics3D {
     }
   }
 
-  /** Rubble fragments thrown back over a Digger's tail. */
+  /** Rubble fragments thrown back from a Digger working toward `yaw`. */
   private fragments(x: number, z: number, yaw: number, count: number): void {
     const bx = -Math.cos(yaw);
     const bz = Math.sin(yaw);
@@ -470,27 +496,30 @@ export class CosmeticPhysics3D {
     let m = this.entries.get(agent.id);
     if (!m) {
       m = {
-        drawn: -1, x: 0, z: 0, yaw: 0, forward: 0, turn: 0, trod: 0, dustWait: 0,
+        drawn: -1, x: 0, z: 0, yaw: 0, rest: 0, way: 0, turn: 0, trod: 0, dustWait: 0, drive: { x: 0, v: 0 },
         pitch: { x: 0, v: 0 }, roll: { x: 0, v: 0 }, heave: { x: 0, v: 0 },
       };
       this.entries.set(agent.id, m);
     }
     if (m.drawn !== this.frameNo - 1) {
-      m.forward = m.turn = m.trod = m.dustWait = 0;
+      m.rest = m.way = m.turn = m.trod = m.dustWait = m.drive.x = m.drive.v = 0;
       m.pitch.x = m.pitch.v = m.roll.x = m.roll.v = m.heave.x = m.heave.v = 0;
     } else if (dt > 0) {
       const dx = agent.wx - m.x;
       const dz = agent.wz - m.z;
-      const forward = (dx * Math.cos(agent.yaw) - dz * Math.sin(agent.yaw)) / (dt * speed);
-      const turn = lerpAngle(0, agent.yaw - m.yaw, 1) / (dt * speed);
-      const follow = 1 - Math.exp(-MOTION_FOLLOW * dt);
-      const before = m.forward;
-      m.forward += (forward - m.forward) * follow;
-      m.turn += (turn - m.turn) * follow;
-      const accel = (m.forward - before) / dt;
-      stepSpring(m.pitch, -clamp(m.forward * 0.012 + accel * 0.006, MAX_LEAN), SUSPENSION_OMEGA, dt);
+      if (dx || dz) {
+        m.rest = 0;
+        m.way = dx * Math.cos(agent.yaw) - dz * Math.sin(agent.yaw) >= 0 ? 1 : -1;
+      } else {
+        m.rest += dt;
+        if (m.rest > Math.max(MIN_REST_S, STRIDE_REST_S / speed)) m.way = 0;
+      }
+      stepSpring(m.drive, m.way, DRIVE_OMEGA, dt);
+      // Not scaled by run speed: a turn then leans a mech by its angle, however few frames it takes.
+      m.turn += (lerpAngle(0, agent.yaw - m.yaw, 1) / dt - m.turn) * (1 - Math.exp(-TURN_FOLLOW * dt));
+      stepSpring(m.pitch, -clamp(m.drive.x * 0.05 + m.drive.v * 0.03, MAX_LEAN), SUSPENSION_OMEGA, dt);
       stepSpring(m.roll, -clamp(m.turn * 0.05, MAX_BANK), SUSPENSION_OMEGA, dt);
-      stepSpring(m.heave, -Math.min(MAX_SQUAT, Math.max(0, -accel) * 0.004), SUSPENSION_OMEGA, dt);
+      stepSpring(m.heave, -Math.min(MAX_SQUAT, Math.max(0, -m.drive.v * Math.sign(m.drive.x)) * 0.03), SUSPENSION_OMEGA, dt);
       if (agent.role === 'hauler' || agent.role === 'digger') {
         m.trod += Math.hypot(dx, dz);
         m.dustWait += dt;
