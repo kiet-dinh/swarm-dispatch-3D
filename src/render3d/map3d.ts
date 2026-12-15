@@ -2180,12 +2180,15 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   };
 
   const activePointers = new Set<number>();
-  let downPointerId: number | null = null;
-  let downX = 0;
-  let downY = 0;
-  let pointerDragged = false;
-  let downCanPick = false;
-  let downIsPan = false;
+  /** The press under way, from the first pointer down until it lifts. Only a left press that never drags can pick. */
+  let press: {
+    pointerId: number;
+    x: number;
+    y: number;
+    canPick: boolean;
+    isPan: boolean;
+    dragged: boolean;
+  } | null = null;
 
   let hovering = false;
   let hoverX = 0;
@@ -2280,22 +2283,23 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
         e.stopPropagation();
         e.preventDefault();
         activePointers.delete(e.pointerId);
-        downPointerId = null;
+        press = null;
         moveCamera(applyMinimapJump(pose, hit, size.w, size.h, s.grid));
         onCancelFollow();
         return;
       }
     }
     if (isFirst) {
-      downPointerId = e.pointerId;
-      downX = e.clientX;
-      downY = e.clientY;
-      pointerDragged = false;
-      downCanPick = isPrimary;
-      downIsPan = isPanDrag(e);
-    } else {
-      pointerDragged = true;
-      downIsPan = false;
+      press = {
+        pointerId: e.pointerId,
+        x: e.clientX,
+        y: e.clientY,
+        canPick: isPrimary,
+        isPan: isPanDrag(e),
+        dragged: false,
+      };
+    } else if (press) {
+      press.dragged = true;
     }
     if (!isPrimary) rig.takeOver();
   };
@@ -2307,11 +2311,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       hoverX = e.clientX;
       hoverY = e.clientY;
     }
-    if (e.pointerId !== downPointerId || pointerDragged) return;
-    if (!isClickGesture(e.clientX - downX, e.clientY - downY)) {
-      pointerDragged = true;
+    if (!press || e.pointerId !== press.pointerId || press.dragged) return;
+    if (!isClickGesture(e.clientX - press.x, e.clientY - press.y)) {
+      press.dragged = true;
       rig.takeOver();
-      if (downIsPan && followRef.current) {
+      if (press.isPan && followRef.current) {
         onCancelFollow();
       }
     }
@@ -2319,15 +2323,9 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
   const onPointerEnd = (e: PointerEvent) => {
     activePointers.delete(e.pointerId);
-    const wasClick =
-      e.type === 'pointerup' &&
-      e.pointerId === downPointerId &&
-      downCanPick &&
-      !pointerDragged &&
-      activePointers.size === 0;
-    if (e.pointerId === downPointerId) {
-      downPointerId = null;
-    }
+    if (!press || e.pointerId !== press.pointerId) return;
+    const wasClick = e.type === 'pointerup' && press.canPick && !press.dragged && activePointers.size === 0;
+    press = null;
     if (wasClick) {
       pickAtClientPoint(e.clientX, e.clientY);
     }
