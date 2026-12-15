@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { LEVELS, PING_TICKS, TPS, createSim, levelSeed, reach, step, withDefaults } from '../sim';
+import type { Speed } from '../game/frame';
 import { cellToWorld } from './sceneController';
 import {
   BEACON_ARC_Y,
@@ -846,13 +847,45 @@ describe('WorldLayers3D — Diorama 3D Beacon arcs and scent shimmer', () => {
     expect(silent.beaconLinks[0].pulse).toBeNull();
   });
 
+  it('keeps Signals moving at 64x and Max, in real time, and holds them on Pause and once the run is over', () => {
+    const { sim } = linkedSim(6);
+    const layers = new WorldLayers3D();
+    const at = (speed: Speed, running = true) => {
+      const snap = layers.update(sim, PALETTE, { ...LIVE, speed, running });
+      return { sec: snap.signalSec, pulse: snap.beaconLinks[0].pulse! };
+    };
+    // 100 ms a frame at 4 cells a second over 6 cells: the same small step at every speed, so none makes it jump.
+    let last = at(1);
+    for (const speed of [16, 64, 'max', 'max', 1] as const) {
+      const next = at(speed);
+      expect(next.sec - last.sec).toBeCloseTo(0.1, 6);
+      expect((next.pulse - last.pulse + 1) % 1).toBeCloseTo(0.4 / 6, 6);
+      last = next;
+    }
+    expect(at(64, false)).toEqual(last);
+    expect(at('max', false)).toEqual(last);
+    sim.over = 'done';
+    expect(at('max')).toEqual(last);
+  });
+
+  it('still rests the Base alarm strobe at 64x and Max', () => {
+    const { sim } = linkedSim(6);
+    sim.fleets[0].alarm = 1;
+    const layers = new WorldLayers3D();
+    const strobe = (speed: Speed) => layers.update(sim, PALETTE, { ...LIVE, speed }).bases[0].alarm;
+    const held = strobe(1);
+    expect(strobe(64)).toBe(held);
+    expect(strobe('max')).toBe(held);
+    expect(strobe(1)).not.toBe(held);
+  });
+
   it('animates scent only while running, and its crest never outshines the Fleet color', () => {
     const { sim } = linkedSim(6);
     const layers = new WorldLayers3D();
-    const t0 = layers.update(sim, PALETTE, LIVE).ambientSec;
-    const t1 = layers.update(sim, PALETTE, LIVE).ambientSec;
+    const t0 = layers.update(sim, PALETTE, LIVE).signalSec;
+    const t1 = layers.update(sim, PALETTE, LIVE).signalSec;
     expect(t1).toBeGreaterThan(t0);
-    expect(layers.update(sim, PALETTE, { ...LIVE, running: false }).ambientSec).toBe(t1);
+    expect(layers.update(sim, PALETTE, { ...LIVE, running: false }).signalSec).toBe(t1);
 
     const open = sim.rock.findIndex((r, i) => r === 0 && sim.shown[i] === 1);
     sim.fleets[0].ph[open] = 1000;

@@ -89,12 +89,15 @@ export function headingToYaw(heading: number): number {
   return Math.atan2(-dir[1], dir[0]);
 }
 
+/** The same angle in -PI..PI: for a difference of two angles, the shortest signed turn. */
+export function wrapAngle(rad: number): number {
+  const a = rad % TAU;
+  return a > Math.PI ? a - TAU : a < -Math.PI ? a + TAU : a;
+}
+
 /** Shortest-arc angular interpolation from angle `a` to angle `b` by factor `t` in [0, 1]. */
 export function lerpAngle(a: number, b: number, t: number): number {
-  let diff = (b - a) % TAU;
-  if (diff > Math.PI) diff -= TAU;
-  if (diff < -Math.PI) diff += TAU;
-  return a + diff * t;
+  return a + wrapAngle(b - a) * t;
 }
 
 function haulerColor(a: Agent, p: AgentPalette): string {

@@ -212,6 +212,21 @@ export function distanceBounds3d(width: number, height: number, grid: GridSize, 
   return { minDistance, maxDistance };
 }
 
+/**
+ * Distance bounds for a camera at `distance`. One already closer than the map's zoom limit, as after a Chase Cam
+ * ride, may stay there but come no closer.
+ */
+export function distanceBoundsFrom3d(
+  distance: number,
+  width: number,
+  height: number,
+  grid: GridSize,
+  fovDeg = CAMERA_FOV_DEG,
+) {
+  const { minDistance, maxDistance } = distanceBounds3d(width, height, grid, fovDeg);
+  return { minDistance: Math.min(minDistance, distance), maxDistance };
+}
+
 /** Default 3D camera pose framing the entire map at the default tactical tilt. */
 export function fitCamera3d(width: number, height: number, grid: GridSize, fovDeg = CAMERA_FOV_DEG): Camera3DPose {
   return {
@@ -243,7 +258,7 @@ export function clampCamera3d(
   };
 }
 
-/** `clampCamera3d`, but a camera already closer than the map's zoom limit, as after a Chase Cam ride, stays there. */
+/** `clampCamera3d`, but keeping a camera that is already close where it is (`distanceBoundsFrom3d`). */
 export function clampWithCloseLimit(
   pose: Camera3DPose,
   width: number,
@@ -251,8 +266,9 @@ export function clampWithCloseLimit(
   grid: GridSize,
   fovDeg = CAMERA_FOV_DEG,
 ): Camera3DPose {
-  const bounded = clampCamera3d(pose, width, height, grid, fovDeg);
-  return { ...bounded, distance: Math.min(bounded.distance, pose.distance) };
+  const { minDistance, maxDistance } = distanceBoundsFrom3d(pose.distance, width, height, grid, fovDeg);
+  const distance = Math.min(maxDistance, Math.max(minDistance, pose.distance));
+  return { ...clampCamera3d(pose, width, height, grid, fovDeg), distance };
 }
 
 /** Convert a 2D camera into a matching 3D camera pose preserving center and zoom. */

@@ -135,8 +135,8 @@ export function beaconArcPoint<P extends { x: number; y: number; z: number }>(
 }
 
 export interface WorldLayersSnapshot {
-  /** Seconds of unpaused 1x-16x animation, for crystal, scent and pulse motion. */
-  ambientSec: number;
+  /** Seconds of unpaused animation at any speed, for scent shimmer and Beacon pulses. */
+  signalSec: number;
   /** Packed [wx, wz, alpha, colorSlot, ...] for Fleet scent trail Signals. */
   scentData: Float32Array;
   scentCount: number;
@@ -255,8 +255,10 @@ export class WorldLayers3D {
   private depositPerimeterPool: ProjectedDepositPerimeter[] = [];
   private oreChunkData = new Float32Array(0);
   private crystalPool: ProjectedCrystal[] = [];
-  /** Seconds of unpaused 1x-16x animation. */
+  /** Seconds of unpaused 1x-16x animation, for Ore crystal shimmer and the alarm strobe. */
   private ambientSec = 0;
+  /** Seconds of unpaused animation at any speed: Signals keep moving at 64x and Max. */
+  private signalSec = 0;
   private radioPingPool: ProjectedRadioPing[] = [];
   private beaconLinkPool: ProjectedBeaconLink[] = [];
   private drawnPingX: number[] = [];
@@ -327,6 +329,7 @@ export class WorldLayers3D {
     const active = running && !s.over;
     const safeDtMs = Math.max(0, dtMs);
     let tickFrac = 0;
+    if (active) this.signalSec += safeDtMs / 1000;
     if (active && !snapped) this.ambientSec += safeDtMs / 1000;
     if (!snapped) {
       const tickDurationMs = 1000 / (TPS * speed);
@@ -631,14 +634,14 @@ export class WorldLayers3D {
         slot.rise = Math.min(BEACON_ARC_MAX_RISE, 0.5 + 0.12 * length);
         // Offset by the Beacons' own cells, so links do not pulse in step and none jumps when others come or go.
         slot.pulse = radioActive
-          ? ((this.ambientSec * BEACON_PULSE_SPEED) / length + cellHash(a.x + b.x, a.y + b.y, 11)) % 1
+          ? ((this.signalSec * BEACON_PULSE_SPEED) / length + cellHash(a.x + b.x, a.y + b.y, 11)) % 1
           : null;
         beaconLinkCount++;
       }
     }
 
     return {
-      ambientSec: this.ambientSec,
+      signalSec: this.signalSec,
       scentData: this.scentData,
       scentCount: scentOffset / 4,
       wearData: this.wearData,

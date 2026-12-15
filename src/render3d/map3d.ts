@@ -108,7 +108,6 @@ import {
   camera2dTo3d,
   cellHash,
   camera3dTo2d,
-  distanceBounds3d,
   fitCamera3d,
   fitDistance3d,
   shouldPreserveCameraOnSimChange,
@@ -1659,7 +1658,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
     // 1. Fleet scent trails (Signals): flat tiles, or in Diorama 3D soft shimmering ribbons.
     scentUniforms.ribbon.value = diorama ? 1 : 0;
-    scentUniforms.time.value = snap.ambientSec;
+    scentUniforms.time.value = snap.signalSec;
     if (snap.scentCount > 0 || scentPool.mesh) {
       if (snap.scentCount > 0) {
         const { mesh } = scentPool.ensure(snap.scentCount);
@@ -2176,7 +2175,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   const applyDistanceBounds = (s: Sim) => {
     const view = { width: size.w, height: size.h, grid: s.grid };
     controls.minDistance = rig.closestDistance(camera.position.distanceTo(controls.target), view);
-    controls.maxDistance = distanceBounds3d(size.w, size.h, s.grid).maxDistance;
+    controls.maxDistance = fitDistance3d(size.w, size.h, s.grid);
   };
 
   const activePointers = new Set<number>();
