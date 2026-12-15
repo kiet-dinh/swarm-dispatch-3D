@@ -6,9 +6,9 @@
 //   npm run ship                 test, build, push, open or update the PR, automerge
 //   npm run ship -- --no-merge   the same, but leave the PR for a manual merge
 //   npm run ship -- --skip-checks  skip the local tests and build
-//   npm run ship -- --watch      wait for CI and report the result
+//   npm run ship -- --watch      wait for CI and the merge, and report the result
 //
-// Commit your work first: the script refuses to ship uncommitted changes.
+// Commit your work first: the script refuses to ship uncommitted changes to tracked files (untracked files are left alone).
 import { execFileSync, spawnSync } from 'node:child_process';
 
 const args = new Set(process.argv.slice(2));
@@ -32,7 +32,8 @@ const branch = run('git', ['rev-parse', '--abbrev-ref', 'HEAD']);
 const base = (tryRun('gh', ['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name']) || 'main');
 if (branch === 'HEAD') fail('not on a branch (detached HEAD).');
 if (branch === base) fail(`you are on ${base}. Make a branch first: git switch -c <name>`);
-if (run('git', ['status', '--porcelain'])) fail('there are uncommitted changes. Commit them first.');
+// Untracked files are never pushed, so only edits to tracked files block shipping.
+if (run('git', ['status', '--porcelain', '--untracked-files=no'])) fail('there are uncommitted changes to tracked files. Commit them first.');
 
 run('git', ['fetch', 'origin', base]);
 const ahead = Number(run('git', ['rev-list', '--count', `origin/${base}..HEAD`]));
@@ -81,9 +82,30 @@ console.log(merge
 
 if (args.has('--watch')) {
   step('wait for CI');
-  // Give GitHub a moment to register the run before watching it.
-  spawnSync(process.execPath, ['-e', 'setTimeout(()=>{}, 10000)']);
-  const w = spawnSync('gh', ['pr', 'checks', number, '--watch', '--fail-fast'], { stdio: 'inherit' });
-  if (w.status !== 0) fail('CI failed. See the PR for details.');
+  const pause = (ms) => spawnSync(process.execPath, ['-e', `setTimeout(()=>{}, ${ms})`]);
+  // Pushing and labelling each start a CI run, and the newer cancels the older, so watch the newest run on the
+  // branch and look again when it ends, in case a newer one started meanwhile. Cancelled runs are not failures.
+  const latest = () => tryRun('gh', ['run', 'list', '--workflow', 'CI', '--branch', branch, '--limit', '1', '--json', 'databaseId,status,conclusion', '--jq', '.[0] | [.databaseId,.status,.conclusion] | @tsv']);
+  let result = null;
+  for (let tries = 0; tries < 20 && !result; tries++) {
+    // Give GitHub a moment to register the run before watching it.
+    pause(10000);
+    const row = latest();
+    if (!row) continue;
+    const [id] = row.split('\t');
+    spawnSync('gh', ['run', 'watch', id, '--interval', '15'], { stdio: 'inherit' });
+    const [againId, status, conclusion] = (latest() ?? '').split('\t');
+    if (againId === id && status === 'completed' && conclusion !== 'cancelled') result = conclusion;
+  }
+  if (result !== 'success') fail(`CI ${result ?? 'did not finish'}. See the PR for details.`);
   console.log('\nship: CI passed.');
+  if (merge) {
+    let state = '';
+    for (let tries = 0; tries < 12 && state !== 'MERGED'; tries++) {
+      pause(5000);
+      state = tryRun('gh', ['pr', 'view', number, '--json', 'state', '--jq', '.state']) ?? '';
+    }
+    if (state !== 'MERGED') fail(`CI passed but PR #${number} is ${state || 'in an unknown state'}, not merged. See the automerge job.`);
+    console.log(`ship: PR #${number} merged.`);
+  }
 }

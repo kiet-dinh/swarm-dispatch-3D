@@ -80,20 +80,25 @@ jobs:
     if: >-
       github.event_name == 'pull_request' &&
       !github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      contains(github.event.pull_request.labels.*.name, 'automerge')
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       actions: write
       contents: write
       pull-requests: write
     steps:
-      - name: Merge the pull request
+      - name: Merge the pull request if it is labelled automerge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # Read the labels now, not from the event: pushing and labelling each start a run, the newer one cancels the
+        # older, and the survivor may have started before the label was added.
         run: |
+          if ! gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json labels --jq '.labels[].name' | grep -qx automerge; then
+            echo "Not labelled automerge: leaving it for a manual merge."
+            exit 0
+          fi
           gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --delete-branch --match-head-commit "$HEAD_SHA"
           # A merge made with this token does not start other workflows, so publish the site from here.
           gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
