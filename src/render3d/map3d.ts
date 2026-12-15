@@ -90,18 +90,13 @@ import {
 import type { WorldLayersSnapshot } from './worldLayers';
 import { applyMinimapJump, hitTestMinimap } from './hudAndLabels';
 import { BillboardLabelLayer3D, HudOverlay2D } from './hudOverlay';
+import { CameraRig3D } from './cameraRig';
 import {
-  CHASE_DISTANCE,
-  ChaseCamera3D,
   computeHoverReticle,
   computeSelectionOverlay,
   findProjectedAgent,
-  followDistance3d,
   isClickGesture,
   pickAgentHybrid,
-  resolveCameraMode,
-  stepCameraTransition,
-  stepFollowCamera3d,
 } from './interaction';
 import type { FollowMode } from './interaction';
 import {
@@ -113,7 +108,6 @@ import {
   camera2dTo3d,
   cellHash,
   camera3dTo2d,
-  clampCamera3d,
   distanceBounds3d,
   fitCamera3d,
   fitDistance3d,
@@ -2068,17 +2062,17 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     cameraDirty = true;
   };
 
-  /** Where a damped Fit or minimap jump is heading in Diorama 3D, or null while the camera is not on its way. */
-  let transition: Camera3DPose | null = null;
+  const rig = new CameraRig3D(followRef.current);
+  let followMode: FollowMode = initialFollowMode;
 
   /** A one-off camera move: damped in Diorama 3D, at once in Tactical 3D. */
   const moveCamera = (goal: Camera3DPose) => {
     if (currentStyle === 'diorama') {
-      transition = goal;
+      rig.glideTo(goal);
       cameraDirty = true;
       return;
     }
-    transition = null;
+    rig.takeOver();
     applyPose(goal);
     reportZoomState();
   };
@@ -2091,7 +2085,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     return { pose, zoom, cellPx };
   };
 
-  const reportZoomState = () => {
+  /** Tell React the zoom. While the rig itself eases, only whether Fit applies, so React never renders every frame. */
+  const reportZoomState = (easing = false) => {
     const s = simRef.current;
     if (!s) return;
     const fit = fitCamera3d(size.w, size.h, s.grid);
@@ -2103,7 +2098,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       Math.abs(pose.targetZ) < 0.5 &&
       Math.abs(pose.polar - fit.polar) < FIT_ANGLE_EPS &&
       Math.abs(pose.azimuth) < FIT_ANGLE_EPS;
-    if (Math.abs(zoom - lastReportedZoom) > 0.01 || isFit !== lastReportedFit) {
+    if ((!easing && Math.abs(zoom - lastReportedZoom) > 0.01) || isFit !== lastReportedFit) {
       lastReportedZoom = zoom;
       lastReportedFit = isFit;
       onZoomChange(zoom, isFit);
@@ -2177,22 +2172,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   };
 
   let lastAgentSnap: AgentFrameSnapshot | null = null;
-  let prevFollow = followRef.current;
-  /** Follow easing the orbit distance to its own ('in'), or back out after a Chase Cam ride; null once it has settled. */
-  let followZoom: 'in' | 'out' | null = followRef.current ? 'in' : null;
-  let followMode: FollowMode = initialFollowMode;
-  let cameraMode: 'free' | FollowMode = 'free';
-  const chaseCamera = new ChaseCamera3D();
 
-  /**
-   * The Chase Cam rides closer than the map's zoom limit. Once it ends, the player keeps the distance they are at
-   * and can only move out from there, so the view never jumps.
-   */
   const applyDistanceBounds = (s: Sim) => {
-    const { minDistance, maxDistance } = distanceBounds3d(size.w, size.h, s.grid);
-    const closest = cameraMode === 'chase' ? CHASE_DISTANCE : camera.position.distanceTo(controls.target);
-    controls.minDistance = Math.min(minDistance, closest);
-    controls.maxDistance = maxDistance;
+    const view = { width: size.w, height: size.h, grid: s.grid };
+    controls.minDistance = rig.closestDistance(camera.position.distanceTo(controls.target), view);
+    controls.maxDistance = distanceBounds3d(size.w, size.h, s.grid).maxDistance;
   };
 
   const activePointers = new Set<number>();
@@ -2251,7 +2235,6 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     if (rect.width <= 0 || rect.height <= 0) return;
     const picked = agentAt(s, lastAgentSnap, clientX - rect.left, clientY - rect.top, rect);
     if (picked == null) {
-      followZoom = null;
       onCancelFollow();
     }
     onSelect(picked);
@@ -2295,7 +2278,6 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
         e.preventDefault();
         activePointers.delete(e.pointerId);
         clickPointerId = null;
-        followZoom = null;
         moveCamera(applyMinimapJump(pose, hit, size.w, size.h, s.grid));
         onCancelFollow();
         return;
@@ -2308,8 +2290,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     } else {
       pointerDragged = true;
       downIsPan = false;
-      followZoom = null;
-      transition = null;
+      rig.takeOver();
     }
   };
 
@@ -2323,9 +2304,8 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     if (e.pointerId !== clickPointerId || pointerDragged) return;
     if (!isClickGesture(e.clientX - downX, e.clientY - downY)) {
       pointerDragged = true;
-      transition = null;
+      rig.takeOver();
       if (downIsPan && followRef.current) {
-        followZoom = null;
         onCancelFollow();
       }
     }
@@ -2351,8 +2331,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   };
 
   const onWheel = () => {
-    followZoom = null;
-    transition = null;
+    rig.takeOver();
   };
 
   dom.addEventListener('pointerdown', onPointerDownCapture, { capture: true });
@@ -2388,7 +2367,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     camera.updateProjectionMatrix();
 
     applyDistanceBounds(s);
-    if (transition) transition = clampCamera3d(transition, w, h, g);
+    rig.resize({ width: w, height: h, grid: g });
 
     palette = readPalette(container);
     applyPaletteColors(palette);
@@ -2490,8 +2469,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       throttle.reset();
       accumulatedDtMs = 0;
       if (!preserve) {
-        followZoom = null;
-        transition = null;
+        rig.takeOver();
         onSimReset();
         applyPose(fitCamera3d(size.w, size.h, s.grid));
       }
@@ -2500,13 +2478,11 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
 
     applyDistanceBounds(s);
     controls.update(dt);
-    if (transition && !followRef.current) {
-      const next = stepCameraTransition(getCurrentPose(), transition, Math.min(0.1, dt));
-      if (next === transition) transition = null;
-      applyPose(next);
-    }
+    if (rig.syncFollow(followRef.current)) cameraDirty = true;
+    const glided = rig.stepGlide(getCurrentPose(), Math.min(0.1, dt));
+    if (glided) applyPose(glided);
     clampControlsTarget();
-    if (cameraDirty && followZoom == null && !transition) reportZoomState();
+    if (cameraDirty) reportZoomState(rig.moving);
 
     accumulatedDtMs += dt * 1000;
 
@@ -2516,15 +2492,6 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     const speed = speedRef.current;
     const running = runningRef.current;
     const now = performance.now();
-
-    if (follow && !prevFollow) {
-      followZoom = 'in';
-      transition = null;
-      cameraDirty = true;
-    } else if (!follow && prevFollow) {
-      followZoom = null;
-    }
-    prevFollow = follow;
 
     if (!throttle.shouldDraw({ nowMs: now, speed, running, sim: s, viewFleet: vf, selectedId: selId, cameraDirty })) {
       return;
@@ -2544,41 +2511,22 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     });
     lastAgentSnap = agentSnap;
 
-    const target = follow ? findProjectedAgent(agentSnap, selId) : null;
-    const nextMode = resolveCameraMode({
-      diorama: currentStyle === 'diorama',
-      follow,
-      followMode,
-      hasTarget: target != null,
-    });
-    if (nextMode !== cameraMode) {
-      if (nextMode === 'chase') followZoom = 'in';
-      else if (cameraMode === 'chase') followZoom = nextMode === 'orbit' && target ? 'out' : null;
-      cameraMode = nextMode;
-      chaseCamera.reset();
-      applyDistanceBounds(s);
-    }
-    if (target) {
-      const view = { dtSec: Math.min(0.1, frameDtMs / 1000), width: size.w, height: size.h, grid: s.grid };
-      const pose = getCurrentPose();
-      const chasing = cameraMode === 'chase';
-      const nextPose = chasing
-        ? chaseCamera.step(pose, target, { ...view, steer: activePointers.size === 0, zoom: followZoom === 'in' })
-        : stepFollowCamera3d(pose, target, { ...view, zoomIn: followZoom === 'in', zoomOut: followZoom === 'out' });
-      const restDistance = chasing ? CHASE_DISTANCE : followDistance3d(size.w, size.h, s.grid);
-      const settled = followZoom != null && (
-        Math.abs(nextPose.distance - restDistance) <= 0.05 ||
-        // Orbit Follow never pulls out a player who was already closer.
-        (!chasing && followZoom === 'in' && nextPose.distance < restDistance)
-      );
-      applyPose(nextPose);
-      if (settled) {
-        followZoom = null;
-        reportZoomState();
-      }
-    } else if (follow) {
-      followZoom = null;
-    }
+    const wasMoving = rig.moving;
+    const followed = rig.stepFollow(
+      getCurrentPose(),
+      {
+        diorama: currentStyle === 'diorama',
+        follow,
+        followMode,
+        target: follow ? findProjectedAgent(agentSnap, selId) : null,
+        steer: activePointers.size === 0,
+      },
+      { width: size.w, height: size.h, grid: s.grid },
+      Math.min(0.1, frameDtMs / 1000),
+    );
+    applyDistanceBounds(s);
+    if (followed) applyPose(followed);
+    if (followed || wasMoving) reportZoomState(rig.moving);
 
     const { pose: currentPose, zoom: currentZoom, cellPx } = cameraMetrics(s);
 
@@ -2650,6 +2598,9 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     setStyle(style: Map3DStyle) {
       if (currentStyle === style) return;
       currentStyle = style;
+      // Tactical 3D moves its camera at once, so a glide under way lands there.
+      const landed = style === 'tactical' ? rig.land() : null;
+      if (landed) applyPose(landed);
       if (style === 'diorama' && !dio) {
         ensureDiorama();
         const s = simRef.current ?? sim0;
@@ -2675,26 +2626,19 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     zoomBy(factor: number) {
       const s = simRef.current;
       if (!s || factor <= 0) return;
-      followZoom = null;
-      const pose = transition ?? getCurrentPose();
-      const { minDistance, maxDistance } = distanceBounds3d(size.w, size.h, s.grid);
-      const nextDist = Math.min(maxDistance, Math.max(minDistance, pose.distance / factor));
-      if (transition) {
-        transition = { ...transition, distance: nextDist };
-        return;
-      }
-      applyPose({ ...pose, distance: nextDist });
+      const next = rig.zoomBy(getCurrentPose(), factor, { width: size.w, height: size.h, grid: s.grid });
+      if (!next) return;
+      applyPose(next);
       reportZoomState();
     },
     fit() {
       const s = simRef.current;
       if (!s) return;
-      followZoom = null;
       moveCamera(fitCamera3d(size.w, size.h, s.grid));
     },
     getCamera2D(): Camera {
       const s = simRef.current ?? sim0;
-      const pose = transition ?? getCurrentPose();
+      const pose = rig.destination(getCurrentPose());
       const fitDist = fitDistance3d(size.w, size.h, s.grid);
       return camera3dTo2d(
         { ...pose, distance: Math.min(fitDist, pose.distance) },

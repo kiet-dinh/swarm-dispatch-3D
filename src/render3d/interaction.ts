@@ -1,10 +1,11 @@
 import { cfgOf, reach, vision } from '../sim';
 import type { Sim } from '../sim';
+import { lerpAngle } from './agentMirror';
 import type { AgentFrameSnapshot, ProjectedAgent } from './agentMirror';
 import {
   CAMERA_FOV_DEG,
   cellToWorld,
-  clampCamera3d,
+  clampWithCloseLimit,
   distanceBounds3d,
   fitDistance3d,
 } from './sceneController';
@@ -229,9 +230,8 @@ export function stepFollowCamera3d(
     }
   }
 
-  return clampAbove(
+  return clampWithCloseLimit(
     { targetX, targetZ, distance, polar: pose.polar, azimuth: pose.azimuth },
-    distance,
     width,
     height,
     grid,
@@ -239,36 +239,23 @@ export function stepFollowCamera3d(
   );
 }
 
-/** `clampCamera3d`, but letting the camera stand as close as `minDistance` where the map's zoom limit is further. */
-function clampAbove(
-  pose: Camera3DPose,
-  minDistance: number,
-  width: number,
-  height: number,
-  grid: GridSize,
-  fovDeg = CAMERA_FOV_DEG,
-): Camera3DPose {
-  const bounded = clampCamera3d(pose, width, height, grid, fovDeg);
-  return { ...bounded, distance: Math.min(bounded.distance, Math.max(minDistance, pose.distance)) };
-}
-
 /** Ease one frame toward `goal`, turning the short way round. Returns `goal` itself on arrival. */
 export function stepCameraTransition(pose: Camera3DPose, goal: Camera3DPose, dtSec: number): Camera3DPose {
   if (dtSec <= 0) return pose;
   const left = Math.exp(-TRANSITION_RATE * dtSec);
-  const turn = turnBetween(pose.azimuth, goal.azimuth);
+  const azimuth = lerpAngle(pose.azimuth, goal.azimuth, 1 - left);
   const next = {
     targetX: goal.targetX + (pose.targetX - goal.targetX) * left,
     targetZ: goal.targetZ + (pose.targetZ - goal.targetZ) * left,
     distance: goal.distance + (pose.distance - goal.distance) * left,
     polar: goal.polar + (pose.polar - goal.polar) * left,
-    azimuth: pose.azimuth + turn * (1 - left),
+    azimuth,
   };
   const arrived =
     Math.hypot(next.targetX - goal.targetX, next.targetZ - goal.targetZ) < TRANSITION_EPS &&
     Math.abs(next.distance - goal.distance) < TRANSITION_EPS &&
     Math.abs(next.polar - goal.polar) < TRANSITION_EPS_RAD &&
-    Math.abs(turn * left) < TRANSITION_EPS_RAD;
+    Math.abs(lerpAngle(0, goal.azimuth - azimuth, 1)) < TRANSITION_EPS_RAD;
   return arrived ? goal : next;
 }
 
@@ -281,12 +268,6 @@ export interface ChaseStepOptions {
   steer?: boolean;
   /** False once the player has picked a distance with the wheel or zoom buttons, which is then kept. */
   zoom?: boolean;
-}
-
-/** The shortest signed turn from angle `a` to angle `b`, in -PI..PI. */
-function turnBetween(a: number, b: number): number {
-  const d = b - a;
-  return Math.atan2(Math.sin(d), Math.cos(d));
 }
 
 /**
@@ -327,7 +308,7 @@ export class ChaseCamera3D {
     let { polar, azimuth, distance } = pose;
     if (steer) {
       // Yaw 0 faces +X and azimuth 0 stands to the south (+Z), so directly behind is a quarter turn back.
-      const offset = -turnBetween(azimuth, target.yaw - Math.PI / 2);
+      const offset = lerpAngle(0, azimuth - (target.yaw - Math.PI / 2), 1);
       const pull = (this.turnVelocity + CHASE_TURN_RATE * offset) * dtSec;
       const turnDecay = Math.exp(-CHASE_TURN_RATE * dtSec);
       this.turnVelocity = (this.turnVelocity - CHASE_TURN_RATE * pull) * turnDecay;
@@ -339,9 +320,8 @@ export class ChaseCamera3D {
     if (zoom) distance = CHASE_DISTANCE + (distance - CHASE_DISTANCE) * decay;
 
     // The map's own zoom limit stands further out than the chase distance, so only the other bounds apply.
-    return clampAbove(
-      { targetX: target.wx - gapX * left, targetZ: target.wz - gapZ * left, distance, polar, azimuth },
-      CHASE_DISTANCE,
+    return clampWithCloseLimit(
+      { targetX: target.wx - gapX * left, targetZ: target.wz - gapZ * left, distance: Math.max(CHASE_DISTANCE, distance), polar, azimuth },
       width,
       height,
       grid,
