@@ -100,6 +100,7 @@ import {
   pickAgentHybrid,
 } from './interaction';
 import type { FollowMode } from './interaction';
+import { SlowFrameGuard } from './slowFrameGuard';
 import {
   CAMERA_FOV_DEG,
   DisposalTracker,
@@ -137,8 +138,10 @@ export interface Map3DOptions {
   onCancelFollow: () => void;
   onSimReset: () => void;
   onFallback: (reason: string) => void;
-  /** Selective Bloom could not run and rendering went direct; the 3D view itself carries on. */
+  /** Selective Bloom could not run, or drew too slowly, and rendering went direct; the 3D view itself carries on. */
   onBloomFallback: (reason: string) => void;
+  /** The 3D view draws slowly even without Selective Bloom: suggest a lighter view, changing nothing. */
+  onSlow: (message: string) => void;
 }
 
 export interface Map3DHandle {
@@ -150,6 +153,9 @@ export interface Map3DHandle {
   getCamera2D: () => Camera;
   dispose: () => void;
 }
+
+/** One for the page session, so leaving and reopening the 3D view does not repeat what it already did. */
+const slowFrames = new SlowFrameGuard();
 
 const ROCK_HEIGHT = 0.85;
 /** Ore crystal emissive intensity, before Selective Bloom lifts a cluster's core shard to HDR. */
@@ -539,6 +545,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     onSimReset,
     onFallback,
     onBloomFallback,
+    onSlow,
   } = options;
   const sim0 = simRef.current!;
   let currentStyle: Map3DStyle = initialStyle;
@@ -2423,6 +2430,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     billboardLabels.dispose();
     throttle.reset();
     accumulatedDtMs = 0;
+    slowFrames.restart();
     cameraDirty = true;
   };
 
@@ -2453,6 +2461,15 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     mechGlow.value = glowOn ? GLOW_LUMINANCE : 0;
   };
 
+  /** Lighten the view, or suggest a lighter one, if it is drawing slowly. */
+  const checkFrameTime = (timestamp: number) => {
+    const action = slowFrames.drawn(timestamp, bloom.active);
+    if (action === 'bloom-off') onBloomFallback('3D+ is running slowly — Bloom turned off.');
+    else if (action === 'suggest-2d') {
+      onSlow(`${currentStyle === 'diorama' ? '3D+' : '3D'} is running slowly on this device — 2D will be smoother.`);
+    }
+  };
+
   const frame = (timestamp: number) => {
     if (disposed) return;
     raf = requestAnimationFrame(frame);
@@ -2472,6 +2489,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       agentAnimation.reset();
       worldLayers.reset();
       throttle.reset();
+      slowFrames.restart();
       accumulatedDtMs = 0;
       if (!preserve) {
         rig.takeOver();
@@ -2499,6 +2517,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     const now = performance.now();
 
     if (!throttle.shouldDraw({ nowMs: now, speed, running, sim: s, viewFleet: vf, selectedId: selId, cameraDirty })) {
+      slowFrames.skipped();
       return;
     }
 
@@ -2562,6 +2581,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     hudOverlay.render(s, currentPose, currentZoom, vf, palette, size.w, size.h);
     throttle.markDrawn({ nowMs: now, speed, sim: s, viewFleet: vf, selectedId: selId });
     cameraDirty = false;
+    checkFrameTime(timestamp);
   };
 
   // Render the initial frame immediately so switching from 2D never flashes blank.
@@ -2596,6 +2616,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   bloom.render();
   hudOverlay.render(sim0, initialPose, initialZoom, viewFleetRef.current, palette, size.w, size.h);
   throttle.markDrawn({ nowMs: performance.now(), speed: speedRef.current, sim: sim0, viewFleet: viewFleetRef.current, selectedId: selectedIdRef.current });
+  slowFrames.restart();
   raf = requestAnimationFrame(frame);
   tracker.add(() => cancelAnimationFrame(raf));
 
@@ -2615,6 +2636,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
       refreshAgentStyle();
       refreshWorldStyle();
       bloom.setStyle(style);
+      slowFrames.restart();
       cosmeticPhysics.reset();
       // Diorama terrain is only kept current while shown: rebuild it on the next frame.
       if (style === 'diorama') terrainCache.reset();
@@ -2622,6 +2644,7 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     },
     setBloom(enabled: boolean) {
       bloom.setEnabled(enabled);
+      slowFrames.restart();
       cameraDirty = true;
     },
     setFollowMode(mode: FollowMode) {

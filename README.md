@@ -76,7 +76,7 @@ The run report shows how the run moved over time, not just its totals:
 - **Activity over time:** how many haulers, and diggers, were doing each thing moment by moment.
 - **Shifting Ground stock and flows:** the canyon as a stock, rubble falling in against rubble carried out, with the crew's clearing capacity against the rate of collapse.
 
-Maps come in four sizes (44 × 28 up to 132 × 84 cells), set per mission. Scroll or pinch to zoom, drag to pan, click the minimap to jump, and select an agent then press Follow to ride along. Use the **2D | 3D | 3D+** toggle in the top-right controls to switch to an optional animated 3D view (left-drag to pan, right-drag or Shift-drag to orbit and tilt, click an agent to inspect or Follow). **3D** (Tactical 3D) is crisp and light; **3D+** (Diorama 3D) adds miniature mechs, lit terrain and a **Bloom** glow you can switch off. While you Follow an agent in 3D+, choose **Orbit** to keep your own angle or **Chase** to ride along behind it.
+Maps come in four sizes (44 × 28 up to 132 × 84 cells), set per mission. Scroll or pinch to zoom, drag to pan, click the minimap to jump, and select an agent then press Follow to ride along. Use the **2D | 3D | 3D+** toggle in the top-right controls to switch to an optional animated 3D view (left-drag to pan, right-drag or Shift-drag to orbit and tilt, click an agent to inspect or Follow). **3D** (Tactical 3D) is crisp and light; **3D+** (Diorama 3D) adds miniature mechs, lit terrain and a **Bloom** glow you can switch off; if 3D+ draws slowly, the game turns Bloom off itself. If either 3D view is still slow, it suggests 2D. While you Follow an agent in 3D+, choose **Orbit** to keep your own angle or **Chase** to ride along behind it.
 
 ## Run it
 

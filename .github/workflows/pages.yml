@@ -28,12 +28,12 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      # The site hands out copies of React and the fonts, whose licenses ask to travel with them.
+      # The site hands out copies of React, Three.js and the fonts, whose licenses ask to travel with them.
       - name: Add the licenses
         run: |
           mkdir dist/licenses
           cp LICENSE NOTICE dist/licenses/
-          for p in react react-dom scheduler @fontsource/chakra-petch @fontsource/ibm-plex-mono @fontsource/ibm-plex-sans; do
+          for p in react react-dom scheduler three @fontsource/chakra-petch @fontsource/ibm-plex-mono @fontsource/ibm-plex-sans; do
             cp "node_modules/$p/LICENSE" "dist/licenses/$(basename "$p").txt"
           done
       - uses: actions/upload-pages-artifact@v5

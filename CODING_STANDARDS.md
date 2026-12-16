@@ -1,6 +1,6 @@
-# Coding Standards
+# Coding Standards: the 3D View
 
-These standards govern all code written in `swarm-dispatch-3D`, especially the optional 3D view feature. Rules enforced automatically by `tsconfig.json` (`strict`, `noUnusedLocals`, `noUnusedParameters`, `noFallthroughCasesInSwitch`) are intentionally omitted here.
+These standards govern the optional 3D view (`src/render3d/` and the parts of `MapCanvas` that load it). Rules enforced automatically by `tsconfig.json` (`strict`, `noUnusedLocals`, `noUnusedParameters`, `noFallthroughCasesInSwitch`) are intentionally omitted here.
 
 ## 1. Hard Architectural & Domain Invariants
 

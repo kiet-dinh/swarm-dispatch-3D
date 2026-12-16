@@ -294,6 +294,7 @@ export function MapCanvas({
           showNotice(reason);
           setBloom(false);
         },
+        onSlow: showNotice,
       });
     } catch {
       showNotice('WebGL is unavailable — switched back to 2D.');
