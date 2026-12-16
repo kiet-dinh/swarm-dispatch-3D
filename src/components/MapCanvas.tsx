@@ -86,7 +86,8 @@ export function MapCanvas({
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const is3D = mode !== '2d';
-  const [loading3d, setLoading3d] = useState(false);
+  /** The 3D view being fetched, so the button that was pressed shows it. */
+  const [loadingMode, setLoadingMode] = useState<ViewMode | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [bloom, setBloomState] = useState(sessionBloom);
   const bloomRef = useRef(bloom);
@@ -138,32 +139,32 @@ export function MapCanvas({
   const switchMode = useCallback((next: ViewMode) => {
     if (next === '2d') {
       loadTokenRef.current++;
-      setLoading3d(false);
+      setLoadingMode(null);
       setMode('2d');
       return;
     }
-    if (mode === next || loading3d) return;
+    if (mode === next || loadingMode) return;
     setNotice(null);
     if (mod3dRef.current) {
       setMode(next);
       return;
     }
     const token = ++loadTokenRef.current;
-    setLoading3d(true);
+    setLoadingMode(next);
     import('../render3d/map3d')
       .then((mod) => {
         if (loadTokenRef.current !== token) return;
         mod3dRef.current = mod;
-        setLoading3d(false);
+        setLoadingMode(null);
         setMode(next);
       })
       .catch(() => {
         if (loadTokenRef.current !== token) return;
-        setLoading3d(false);
+        setLoadingMode(null);
         setMode('2d');
         showNotice('3D view could not be loaded — staying in 2D.');
       });
-  }, [mode, loading3d, showNotice]);
+  }, [mode, loadingMode, showNotice]);
 
   // ---- 2D canvas render loop (active only in 2D mode)
 
@@ -478,20 +479,22 @@ export function MapCanvas({
           <button
             type="button"
             aria-pressed={mode === '3d'}
-            aria-busy={loading3d}
-            disabled={loading3d}
-            className={loading3d ? 'loading' : undefined}
+            aria-busy={loadingMode === '3d'}
+            disabled={loadingMode != null}
+            className={loadingMode === '3d' ? 'loading' : undefined}
             onClick={() => switchMode('3d')}
           >
-            {loading3d ? '3D…' : '3D'}
+            {loadingMode === '3d' ? '3D…' : '3D'}
           </button>
           <button
             type="button"
             aria-pressed={mode === '3d+'}
-            disabled={loading3d}
+            aria-busy={loadingMode === '3d+'}
+            disabled={loadingMode != null}
+            className={loadingMode === '3d+' ? 'loading' : undefined}
             onClick={() => switchMode('3d+')}
           >
-            3D+
+            {loadingMode === '3d+' ? '3D+…' : '3D+'}
           </button>
         </div>
         {mode === '3d+' && (

@@ -104,8 +104,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .map3d-host .map3d-canvas { cursor: grab; touch-action: none; }
 .map3d-host .map3d-canvas:active { cursor: grabbing; }
 .map3d-host .map3d-hud { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
+/* Bottom left, clear of the buttons above and of the minimap (28% of the map's width) beside it. */
 .map-notice {
-  position: absolute; top: 8px; left: 8px; z-index: 3; max-width: calc(100% - 220px);
+  position: absolute; bottom: 12px; left: 8px; z-index: 3; max-width: calc(72% - 26px);
   background: var(--panel); border: 1px solid var(--scout); border-radius: 3px;
   padding: 5px 10px; font: 500 12px/1.3 var(--font-mono); color: var(--ink);
   pointer-events: none;
@@ -115,6 +116,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .camctl button { background: var(--panel); border: 1px solid var(--line); margin-left: -1px; padding: 5px 9px; min-width: 32px; font: 500 12px var(--font-mono); color: var(--ink); }
 .camctl button:first-child { border-radius: 3px 0 0 3px; margin-left: 0; }
 .camctl button:last-child { border-radius: 0 3px 3px 0; }
+.camctl button:only-child { border-radius: 3px; }
 .camctl button:hover:not(:disabled) { border-color: var(--mute); position: relative; }
 .camctl button:disabled { color: var(--mute); opacity: 0.55; }
 .camctl button.loading { opacity: 0.85; cursor: progress; }

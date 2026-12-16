@@ -51,7 +51,7 @@ import type { Speed } from '../game/frame';
 import type { Camera } from '../render/camera';
 import { readPalette } from '../render/drawMap';
 import type { Palette } from '../render/drawMap';
-import { AgentMirror3D, DEFAULT_HAULER_RADIUS, FrameThrottle3D } from './agentMirror';
+import { AgentMirror3D, DEFAULT_HAULER_RADIUS, FrameThrottle3D, isSnappedSpeed } from './agentMirror';
 import type { AgentFrameSnapshot } from './agentMirror';
 import { AgentAnimation3D } from './agentAnimation';
 import type { AgentAnimationFrame } from './agentAnimation';
@@ -526,6 +526,18 @@ function finalizeInstancedMesh(mesh: InstancedMesh, count: number, hasInstanceCo
  * Strictly read-only with respect to `Sim`. Disposes all GPU resources and listeners on `dispose()`.
  */
 export function mountMap3D(options: Map3DOptions): Map3DHandle {
+  const tracker = new DisposalTracker();
+  try {
+    return buildMap3D(options, tracker);
+  } catch (err) {
+    // Setup failed part-way: free whatever it had made, canvas included, before the caller falls back to 2D.
+    tracker.disposeAll();
+    throw err;
+  }
+}
+
+/** Builds the scene and its loop, registering everything it makes with `tracker`. */
+function buildMap3D(options: Map3DOptions, tracker: DisposalTracker): Map3DHandle {
   const {
     container,
     initialStyle,
@@ -549,7 +561,6 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
   } = options;
   const sim0 = simRef.current!;
   let currentStyle: Map3DStyle = initialStyle;
-  const tracker = new DisposalTracker();
 
   let renderer: WebGLRenderer;
   try {
@@ -2581,7 +2592,9 @@ export function mountMap3D(options: Map3DOptions): Map3DHandle {
     hudOverlay.render(s, currentPose, currentZoom, vf, palette, size.w, size.h);
     throttle.markDrawn({ nowMs: now, speed, sim: s, viewFleet: vf, selectedId: selId });
     cameraDirty = false;
-    checkFrameTime(timestamp);
+    // At 64x and Max only long gaps are drawn back to back, so measuring there would count hitches alone.
+    if (running && isSnappedSpeed(speed)) slowFrames.skipped();
+    else checkFrameTime(timestamp);
   };
 
   // Render the initial frame immediately so switching from 2D never flashes blank.

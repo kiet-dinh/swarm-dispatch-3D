@@ -28,22 +28,26 @@ export interface AgentAnimationFrame {
   count: number;
 }
 
+const NEUTRAL_POSE: Readonly<AgentAnimationPose> = {
+  bodyLift: 0,
+  bodyPitch: 0,
+  bodyRoll: 0,
+  bodyScaleXZ: 1,
+  rigPitch: 0,
+  rigRoll: 0,
+  rigYaw: 0,
+  rigLift: 0,
+  rigScaleY: 1,
+  payloadLift: 0,
+  shieldFlare: 0,
+  flash: 0,
+};
+
 function resetPose(pose: AgentAnimationPose): void {
-  pose.bodyLift = 0;
-  pose.bodyPitch = 0;
-  pose.bodyRoll = 0;
-  pose.bodyScaleXZ = 1;
-  pose.rigPitch = 0;
-  pose.rigRoll = 0;
-  pose.rigYaw = 0;
-  pose.rigLift = 0;
-  pose.rigScaleY = 1;
-  pose.payloadLift = 0;
-  pose.shieldFlare = 0;
-  pose.flash = 0;
+  copyPose(pose, NEUTRAL_POSE);
 }
 
-function copyPose(dst: AgentAnimationPose, src: AgentAnimationPose): void {
+function copyPose(dst: AgentAnimationPose, src: Readonly<AgentAnimationPose>): void {
   dst.bodyLift = src.bodyLift;
   dst.bodyPitch = src.bodyPitch;
   dst.bodyRoll = src.bodyRoll;
@@ -59,9 +63,7 @@ function copyPose(dst: AgentAnimationPose, src: AgentAnimationPose): void {
 }
 
 function neutralPose(): AgentAnimationPose {
-  const pose = {} as AgentAnimationPose;
-  resetPose(pose);
-  return pose;
+  return { ...NEUTRAL_POSE };
 }
 
 interface AnimationEntry {
