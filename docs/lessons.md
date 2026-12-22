@@ -16,24 +16,28 @@ The report never hides a run that went against the lesson.
 
 ## The claims, and the evidence for them
 
+Counted with haulers that usually take the stronger branch at a fork (`trailPick: 'likely'`), the default since it replaced always the strongest. The switch moved The Gap's time to 210 s and Needle Field's default curiosity to 0.1, so each mission's own seed still shows its lesson.
+
 Each row is 40 pairs on new dice, starting from the mission's defaults; the last column is the mission's own seed. The tests (`src/sim/lessons*.slow.test.ts`) check every claim on the same 40 pairs, from both sides. A claim must be shown in at least 40% of pairs and more than twice as often as it goes against. These results are the latest rerun of `studies/missions.study.ts`, after Shuffle became the default, The Gap got sustained yielding and a thinner wall, and Echo Canyon began with four beacons; they were last recounted on December 6, after haulers began giving up on a deposit they could not get any nearer to (see Sandbox, below). All Hands is checked on the run itself, with no second run: whether the crew turned to digging after each closure and back to hauling once the road reopened. For it "against" means not shown, and "even" that the road was still shut at the end, or reopened in the last 30 s, so the run could not tell; the test asks that the mission's own seed never go against it. Its old claim, radio against silent, was about communication, and on some dice it went the other way while the crew switched and switched back as taught. See [task-switching.md](task-switching.md) and [world-models.md](world-models.md) for the mission changes, and [rival-fleets.md](rival-fleets.md) for the separate Contested Ground studies. Boom and Bust is checked in 8 pairs from each side by the test suite; its full 40-pair sensitivity study is in [growth.md](growth.md). Evolution, like All Hands, is checked on the run itself, on 40 new seeds and its own: "against" means the colony never turned mostly heavy, or hardly turned back; "even" that the near ore never faded, the run ended too soon after the fade, or the colony turned only partway. See [evolution.md](evolution.md). Co-evolution is checked the same way: "against" means a colony's guards hardly rose and fell, or the two colonies' did not move together; "even" that they moved together, but too little. A control with guards born at a fixed chance comes out 10 shown, 19 against, 11 even. See [coevolution.md](coevolution.md).
 
 | Mission | Claim | Measure (tolerance) | Shown | Against | Even | Own seed |
 | --- | --- | --- | --- | --- | --- | --- |
-| First Light | Scouts that can tell haulers what they found beat haulers alone | How the run ended (5% of quota) | 38 | 0 | 2 | Shown (lost with 34 of 38 vs won at 1:19) |
-| Needle Field | Radio gets news of a find to a hauler sooner than a trail | Time from spotted to a hauler knowing (2 s) | 38 | 0 | 2 | Shown (11 s vs 6 s) |
-| The Gap | Priority clears the gap more reliably than Shuffle | Agent time spent waiting (3 points) | 40 | 0 | 0 | Shown (13% vs 2%) |
-| Running Dry | Radio gets the fleet onto the new deposits and does better than trails | How the run ended (5% of quota) | 30 | 0 | 10 | Even (won at 2:09 vs won at 2:07) |
+| First Light | Scouts that can tell haulers what they found beat haulers alone | How the run ended (5% of quota) | 39 | 1 | 0 | Shown (lost with 34 of 38 vs won at 1:30) |
+| Needle Field | Radio gets news of a find to a hauler sooner than a trail | Time from spotted to a hauler knowing (2 s) | 37 | 0 | 3 | Shown (13 s vs 6 s) |
+| The Gap | Priority clears the gap more reliably than Shuffle | Agent time spent waiting (3 points) | 40 | 0 | 0 | Shown (23% vs 1%) |
+| Running Dry | Radio gets the fleet onto the new deposits and does better than trails | How the run ended (5% of quota) | 34 | 0 | 6 | Shown (lost with 72 of 76 vs won at 2:07) |
 | Echo Canyon | With beacons to relay it, news of the far finds reaches the fleet, and it does better than without | How the run ended (5% of quota) | 38 | 1 | 1 | Shown (won at 2:23 vs lost with 58 of 64) |
 | Shifting Ground | By the end of the run, diggers have kept the short way open, where with no diggers it has closed | Share of the last third of the run open (5 points) | 38 | 0 | 2 | Shown (100% vs 0%) |
 | All Hands | When a rockfall closes the road, the crew turns to digging, each worker by its own threshold, and goes back to hauling once the road reopens | Observed in the run itself: at least half the crew digging after each closure, and digging down to a quarter of that once the road reopens | 31 | 0 | 9 | Shown (all 18 dug after each fall; most were hauling again 14 s and 13 s after the road reopened) |
-| Free Play | Sharing finds works on any map: a fleet that shares what it finds does better than haulers who each search alone | Time to bring all the ore home (10 s) | 37 | 0 | 3 | Shown (all the ore home at 3:02 vs 4:16) |
+| Free Play | Sharing finds works on any map: a fleet that shares what it finds does better than haulers who each search alone | Time to bring all the ore home (10 s) | 39 | 0 | 1 | Shown (all the ore home at 2:43 vs 4:16) |
 | Sandbox | At scale, Priority right of way brings all the ore home sooner than Shuffle | Time to bring all the ore home (10 s) | 23 | 1 | 16 | Shown (all the ore home at 5:49 on Shuffle vs 5:27 on Priority) |
 | Common Picture | One picture for the whole fleet, even one read only at base, does better than radio news passed between peers | How the run ended (5% of quota) | 35 | 0 | 5 | Shown (lost with 116 of 118 vs won at 2:40) |
-| Contested Ground | Between two otherwise equal fleets, the one whose guards knock loads loose takes the larger share of the field | Your share of the field (3 points) | 40 | 0 | 0 | Shown (31% against a hostile rival vs 45% against a passive one) |
+| Contested Ground | Between two otherwise equal fleets, the one whose guards knock loads loose takes the larger share of the field | Your share of the field (3 points) | 40 | 0 | 0 | Shown (24% against a hostile rival vs 46% against a passive one) |
 | Boom and Bust | A colony held to 40 agents brings home more ore than one that grows as big as its store allows | Ore home (30 ore) | 40 | 0 | 0 | Shown (1406 vs 1653 ore home) |
 | Evolution | While the ore near base is plentiful the colony turns heavy, and once it runs short the colony turns light | Observed in the run itself: a mean hauler type of at least 1.8 (of 3) while the near ore lasts, and at least 0.75 lower by the last minute | 39 | 1 | 0 | Shown (mean type 2.6 by 4:04, light haulers ahead from 11:00, 0.1 at the end) |
 | Co-evolution | When each colony breeds guards in answer to its hurt haulers, both colonies' guard numbers rise and fall, and in step | Observed in the run itself: each colony's guard share swings 15 points at least twice, and the two correlate above 0.3 within 180 s | 31 | 3 | 6 | Shown (guards peaked at 35% each; 2 and 3 swings; correlation 0.88, the rival 100 s ahead) |
+| Lure | When 3 of the rival's 16 agents are forgers, your colony, trusting its trails, takes the smaller share of the field | Share of the field (3 points) | 28 | 0 | 12 | Shown (43% vs 53% of the field) |
+| Hidden in Plain Sight | A colony with a mix of coats takes a larger share of the field than one all of one coat | Share of the field (3 points) | 27 | 1 | 12 | Shown (49% vs 40% of the field) |
 
 Boom and Bust runs 25 minutes with up to 150 agents, so the test checks it apart (`src/sim/lessons-growth.slow.test.ts`), on 8 pairs from each side and the mission's own seed, and asks that none go against it. Its row is from `studies/boom.study.ts`, which also comes out 40 shown, 0 against, 0 even from the other side (a colony held to 40 against one that may grow to 150). See [growth.md](growth.md).
 
@@ -82,3 +86,11 @@ For Running Dry and Echo Canyon, the first measure tried was how soon news reach
 - **Echo Canyon:** a hauler already deep in the canyon often hears a scout directly.
 
 What radio and relay hops change is how many haulers hear, not how soon the first one does. The report does not record that yet, so those two missions are judged on how the run ended. This is a cruder measure, but it holds over many dice.
+
+## The research behind each lesson
+
+Under the lesson, the report lists **In the research**: two to four findings from the research on the mission's idea, each with its sources linked. They live in `src/sim/research.ts`, keyed by mission as the lessons are.
+
+- **Every source was opened before it went in.** That means the abstract, the publisher's page, or the text itself, and each title, year and page range was checked against Crossref. A source that could not be read was left out, however well known it is.
+- **Each note says no more than its source does.** Most follow the paper's own abstract. Where the game differs from the research, the note sticks to what the research found and says nothing about the game.
+- **The test checks the shape, not the links.** `src/sim/research.test.ts` requires at least two findings for every mission, a source for every finding, an https link for every source, and no source cited under two missions. CI does not reach out to the web, so the links were checked by hand when they went in: every DOI resolved.

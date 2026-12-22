@@ -1,15 +1,15 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import {
-  GENE,
-  ACTIVITY_LABEL, DIG_ACTIVITY_LABEL, MINE, TRACE_EVERY, activityShares, checkText, clock, debrief, digShares, extraSeeds,
-  allHome, changedSettings, cycles, fleetLetter, judgeScores, lessonFor, observeText, routeOpen, runBaseOf, scoreOf, starsFor, stats, story, variantsFor, player, played, rivalFleet, richPhases,
+  catchesPerHauler, GENE,
+  ACTIVITY_LABEL, DIG_ACTIVITY_LABEL, MINE, TPS, TRACE_EVERY, activityShares, checkText, clock, debrief, digShares, extraSeeds,
+  RESEARCH, allHome, changedSettings, cycles, fleetLetter, judgeScores, lessonFor, observeText, routeOpen, runBaseOf, scoreOf, starsFor, stats, story, variantsFor, player, played, rivalFleet, richPhases,
 } from '../sim';
 import type { Job } from '../sim/jobs';
 import { runJobs } from '../game/replayPool';
 import type { DigActivity, Moment, Observed, PairResult, Replay, Sim, Variant, Verdict } from '../sim';
 import { pct, pct1, starString } from '../game/format';
-import { ACTIVITY_SLOT, ActivityTimeline, FlowChart, GrowthChart, GuardRace, HAULER_KEYS, PhasePlot, RoleTimeline, TypeMix, TypeYield } from './Dynamics';
+import { ACTIVITY_SLOT, ActivityTimeline, FlowChart, GrowthChart, GuardRace, HAULER_KEYS, LureChart, PhasePlot, RoleTimeline, ShareChart, CamoChart, HuntChart, TypeMix, TypeYield } from './Dynamics';
 
 const DIGGER_KEYS: DigActivity[] = ['search', 'dig', 'carry', 'wait'];
 
@@ -40,6 +40,7 @@ export function RunReport({ sim, hasNext, onRetry, onNext, onClose }: Props) {
   const { explored, waitFrac } = stats(sim);
   const lines = useMemo(() => story(sim), [sim]);
   const tips = useMemo(() => debrief(sim), [sim]);
+  const perCoat = catchesPerHauler(sim);
   // The player's own rules on new dice, from the what-if replays, drawn behind this run's ore line.
   const [others, setOthers] = useState<Replay[]>([]);
   // On a task-switching mission both activity charts are the same workers, on one scale.
@@ -60,7 +61,33 @@ export function RunReport({ sim, hasNext, onRetry, onNext, onClose }: Props) {
           )}
         </header>
 
-        {sim.fleets.length > 1 ? (
+        {sim.level.camo ? (
+          <div className="tiles">
+            {sim.fleets.map((f) => (
+              <Tile
+                key={f.id}
+                label={f.opponent ? `The rival, with ${sim.agents.filter((a) => a.role === 'guard').length} guards` : `Your colony, ${sim.agents.filter((a) => a.coat === 1).length} of ${sim.agents.filter((a) => a.coat !== null).length} haulers dark`}
+                value={`${f.delivered} ore, ${pct1(f.delivered / (sim.fleets.reduce((n, g) => n + g.delivered, 0) || 1))}`}
+              />
+            ))}
+            <Tile label="Slipped past guards unseen" value={`${sim.trace.evaded}`} />
+            <Tile label="Caught standing out / while matching" value={`${sim.trace.caught.shown} / ${sim.trace.caught.hidden}`} />
+            {perCoat && <Tile label="Catches for each dark / pale hauler" value={`${perCoat.dark.toFixed(1)} / ${perCoat.pale.toFixed(1)}`} />}
+            <Tile label="Ore knocked out of your haulers" value={`${sim.fleets[0].lost}`} />
+          </div>
+        ) : sim.level.lure ? (
+          <div className="tiles">
+            {sim.fleets.map((f) => (
+              <Tile
+                key={f.id}
+                label={f.opponent ? `The rival, ${sim.agents.filter((a) => a.role === 'forger').length} of them forgers` : 'Your colony'}
+                value={`${f.delivered} ore, ${pct1(f.delivered / (sim.fleets.reduce((n, g) => n + g.delivered, 0) || 1))}`}
+              />
+            ))}
+            <Tile label="Led to nothing by a false trail" value={`${sim.trace.misled} times`} />
+            <Tile label="Hauler time lost to false trails" value={`${Math.round(sim.trace.lureTicks / TPS / 60)} min`} />
+          </div>
+        ) : sim.fleets.length > 1 ? (
           <div className="tiles">
             {sim.fleets.map((f) => (
               <Tile
@@ -174,6 +201,26 @@ export function RunReport({ sim, hasNext, onRetry, onNext, onClose }: Props) {
           <section>
             <h3>Hauling and digging, over time</h3>
             <RoleTimeline sim={sim} />
+          </section>
+        )}
+
+        {sim.level.camo && (
+          <section>
+            <h3>Your share of the field, over time</h3>
+            <ShareChart sim={sim} />
+            <h3>Your haulers and the guards, over time</h3>
+            <CamoChart sim={sim} />
+            <h3>What the guards were looking for, over time</h3>
+            <HuntChart sim={sim} />
+          </section>
+        )}
+
+        {sim.level.lure && (
+          <section>
+            <h3>Your share of the field, over time</h3>
+            <ShareChart sim={sim} />
+            <h3>False trails, over time</h3>
+            <LureChart sim={sim} />
           </section>
         )}
 
@@ -354,7 +401,37 @@ function Lesson({ sim }: { sim: Sim }) {
           </p>
         </div>
       )}
+      <Research id={sim.level.id} />
     </section>
+  );
+}
+
+/** What the research says about the mission's idea, each finding with its sources. */
+function Research({ id }: { id: string }) {
+  const findings = RESEARCH[id];
+  if (!findings?.length) return null;
+  return (
+    <div className="research">
+      <h4>In the research</h4>
+      <ul>
+        {findings.map((f) => (
+          <li key={f.text}>
+            <p>{f.text}</p>
+            <ul className="sources">
+              {f.sources.map((src) => (
+                <li key={src.url}>
+                  {src.authors} ({src.year}).{' '}
+                  <a href={src.url} target="_blank" rel="noreferrer">
+                    {src.title}
+                  </a>
+                  . <i>{src.where}</i>.
+                </li>
+              ))}
+            </ul>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

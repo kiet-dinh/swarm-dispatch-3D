@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { COMPLEXITY, DIMENSIONS, LESSONS, LEVELS, ROLES } from '../sim';
-import type { ComplexityRank, Role } from '../sim';
+import type { ComplexityRank, Dimension, Role } from '../sim';
 
 interface Props {
   current: number;
@@ -8,13 +8,14 @@ interface Props {
   onClose: () => void;
 }
 
-const ROLE_ORDER: Role[] = ['scout', 'hauler', 'beacon', 'digger', 'guard'];
+const ROLE_ORDER: Role[] = ['scout', 'hauler', 'beacon', 'digger', 'guard', 'forger'];
 const ROLE_JOB: Record<Role, string> = {
   scout: 'Explores. Sees far, carries nothing.',
   hauler: 'Carries ore home. Sees little.',
   beacon: 'Set out across the map before the run. Never moves; relays radio farther than anyone.',
   digger: 'Moves rubble out of the way.',
   guard: "Claims a deposit and drives another fleet's haulers off it, or knocks their ore loose. Only where fleets meet.",
+  forger: "Lays another fleet's scent, out to nothing, so that fleet's haulers follow it. Only a rival fields them.",
 };
 const RANKS = [1, 2, 3, 4, 5] as ComplexityRank[];
 
@@ -90,9 +91,21 @@ function Pips({ on, n = 5 }: { on: number; n?: number }) {
   );
 }
 
+/** A column the complexity table can sort on: the mission number, the overall rank, or one dimension. */
+type SortKey = 'mission' | 'rank' | Dimension;
+
+/** The missions in the table's order: by the chosen column, ties by mission number, reversed when descending. */
+function sortRows<T extends { level: (typeof LEVELS)[number]; i: number }>(rows: T[], key: SortKey, desc: boolean): T[] {
+  const of = (r: T) =>
+    key === 'mission' ? r.i : key === 'rank' ? r.level.complexity.rank : r.level.complexity.profile[key].level;
+  const sign = desc ? -1 : 1;
+  return [...rows].sort((a, b) => sign * (of(a) - of(b)) || sign * (a.i - b.i));
+}
+
 /** What the game is, what shapes a swarm, the ways agents affect each other, and what each mission teaches. */
 export function Intro({ current, onPlay, onClose }: Props) {
   const [order, setOrder] = useState<'mission' | 'complexity'>('mission');
+  const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: 'mission', desc: false });
   const closeBtn = useRef<HTMLButtonElement>(null);
   useEffect(() => closeBtn.current?.focus(), []);
   useEffect(() => {
@@ -105,6 +118,15 @@ export function Intro({ current, onPlay, onClose }: Props) {
     (a, b) => a.level.complexity.rank - b.level.complexity.rank || a.i - b.i,
   );
   const missions = order === 'complexity' ? byRank : [...byRank].sort((a, b) => a.i - b.i);
+  const rows = sortRows(byRank, sort.key, sort.desc);
+  const columns: { key: SortKey; name: string }[] = [
+    { key: 'mission', name: 'Mission' },
+    { key: 'rank', name: 'Rank' },
+    ...DIMENSIONS.map((d) => ({ key: d.id, name: d.name })),
+  ];
+  const sortedBy = columns.find((c) => c.key === sort.key)!.name;
+  // Clicking the sorted column reverses it; another column sorts on it from the start: first mission, or simplest.
+  const sortOn = (key: SortKey) => setSort((s) => ({ key, desc: s.key === key ? !s.desc : false }));
 
   return (
     <div className="report-wrap" onClick={(e) => e.target === e.currentTarget && onClose()}>
@@ -263,22 +285,39 @@ export function Intro({ current, onPlay, onClose }: Props) {
           </ol>
           <div className="profile-table-wrap">
             <table className="profile-table">
-              <caption>Complexity profiles, simple to complex</caption>
+              <caption>
+                Complexity profiles,{' '}
+                {sort.key === 'mission'
+                  ? sort.desc
+                    ? 'last mission first'
+                    : 'in mission order'
+                  : `by ${sortedBy.toLowerCase()}, ${sort.desc ? 'complex to simple' : 'simple to complex'}`}
+              </caption>
               <thead>
                 <tr>
-                  <th scope="col">Mission</th>
-                  <th scope="col">Rank</th>
-                  {DIMENSIONS.map((d) => (
-                    <th key={d.id} scope="col">
-                      {d.name}
+                  {columns.map((c) => (
+                    <th
+                      key={c.key}
+                      scope="col"
+                      aria-sort={sort.key === c.key ? (sort.desc ? 'descending' : 'ascending') : undefined}
+                    >
+                      <button type="button" className="sort-btn" onClick={() => sortOn(c.key)}>
+                        {c.name}
+                        <span className="sort-mark" aria-hidden="true">
+                          {sort.key === c.key ? (sort.desc ? '▼' : '▲') : ''}
+                        </span>
+                      </button>
                     </th>
                   ))}
                 </tr>
               </thead>
               <tbody>
-                {byRank.map(({ level, i }) => (
+                {rows.map(({ level, i }) => (
                   <tr key={level.id} aria-current={i === current}>
-                    <th scope="row">{level.name}</th>
+                    <th scope="row">
+                      <span className="mission-no">{i + 1}</span>
+                      {level.name}
+                    </th>
                     <td>
                       <Pips on={level.complexity.rank} />
                     </td>

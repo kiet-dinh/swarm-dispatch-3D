@@ -52,6 +52,11 @@ export const ROLES: Record<Role, RoleDef> = {
     role: 'guard', name: 'guard', letter: 'G', vision: 7, capacity: 0, cost: 1,
     stride: 3, loadedStride: 3, rank: 0, blurb: 'claim a deposit, push intruders away',
   },
+  // Only a rival with forgers fields them (Lure): as far-sighted as a scout and twice as quick, and like one it carries nothing.
+  forger: {
+    role: 'forger', name: 'forger', letter: 'F', vision: 7, capacity: 0, cost: 1,
+    stride: 1, loadedStride: 1, rank: 0, blurb: "lay another fleet's scent, out to nothing",
+  },
 };
 
 /** The role that fills whatever budget the other roles leave. */

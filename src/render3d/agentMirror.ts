@@ -1,4 +1,4 @@
-import { DIRS, TPS } from '../sim';
+import { DIRS, TPS, coverBlown, hidden, misled } from '../sim';
 import type { Agent, AgentState, Role, Sim } from '../sim';
 import type { Speed } from '../game/frame';
 
@@ -14,12 +14,16 @@ export interface AgentPalette {
   beacon: string;
   digger: string;
   guard: string;
+  forger: string;
   ore: string;
   rubble: string;
+  trail: string;
   danger: string;
   lead: string;
   fleetB: string;
   types: string[];
+  coatPale: string;
+  coatDark: string;
 }
 
 export interface AgentMirrorUpdateOptions {
@@ -46,9 +50,19 @@ export interface ProjectedAgent {
   radiusScale: number;
   /** Primary body color CSS hex string. */
   color: string;
+  /** Optional secondary color for the role's rig/core (e.g., a forger's victim fleet trail color). */
+  rigColor: string | null;
   carryingOre: boolean;
   carryingRubble: boolean;
   plantedBeacon: boolean;
+  forging: boolean;
+  misled: boolean;
+  /** Camouflage: a hauler's coat (1 dark, 0 pale) or null when uncoated. */
+  coat: 0 | 1 | null;
+  /** Camouflage: true while a coated hauler matches the ground and no guard hunting its coat sees it. */
+  hidden: boolean;
+  /** Camouflage: true while a guard hunting this hauler's coat has it in sight. */
+  coverBlown: boolean;
   fleetRing: boolean;
   blockedRing: boolean;
   state: AgentState;
@@ -109,6 +123,12 @@ function bodyColor(a: Agent, opponent: boolean, p: AgentPalette): string {
   if (opponent) return p.danger;
   if (a.role === 'hauler') return haulerColor(a, p);
   return p[a.role];
+}
+
+function forgerMimicColor(s: Sim, a: Agent, p: AgentPalette): string | null {
+  if (a.role !== 'forger') return null;
+  const victim = a.forge?.victim ?? 0;
+  return s.fleets[victim]?.opponent ? p.danger : victim > 0 ? p.fleetB : p.trail;
 }
 
 function haulerRadiusScale(a: Agent): number {
@@ -252,9 +272,15 @@ export class AgentMirror3D {
           yaw: 0,
           radiusScale: DEFAULT_HAULER_RADIUS,
           color: palette.hauler,
+          rigColor: null,
           carryingOre: false,
           carryingRubble: false,
           plantedBeacon: false,
+          forging: false,
+          misled: false,
+          coat: null,
+          hidden: false,
+          coverBlown: false,
           fleetRing: false,
           blockedRing: false,
           state: 'seek',
@@ -274,9 +300,16 @@ export class AgentMirror3D {
       slot.yaw = yaw;
       slot.radiusScale = haulerRadiusScale(a);
       slot.color = bodyColor(a, opponent, palette);
+      slot.rigColor = forgerMimicColor(s, a, palette);
       slot.carryingOre = a.carry > 0;
       slot.carryingRubble = a.load > 0;
       slot.plantedBeacon = a.role === 'beacon' && a.state === 'planted';
+      slot.forging = a.role === 'forger' && Boolean(a.forge && a.forge.left > 0);
+      slot.misled = !opponent && misled(a);
+      slot.coat = !opponent ? a.coat : null;
+      const blown = !opponent && a.coat !== null && coverBlown(s, a);
+      slot.coverBlown = blown;
+      slot.hidden = !opponent && a.coat !== null && !blown && hidden(s, a);
       slot.fleetRing = !opponent && a.fleet > 0;
       slot.blockedRing = !opponent && a.blocked >= BLOCKED_THRESHOLD;
       slot.state = a.state;

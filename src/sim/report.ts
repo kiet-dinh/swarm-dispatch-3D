@@ -1,5 +1,5 @@
 import { TPS } from './grid';
-import { TRACE_EVERY, runBaseOf, fleetLetter, rolesOf, routeOpen, runFrom, starsFor, player, hasRival, rivalFleet } from './sim';
+import { TRACE_EVERY, runBaseOf, fleetLetter, rolesOf, routeOpen, runFrom, starsFor, player, hasRival, rivalFleet, isRich } from './sim';
 import type { RunBase } from './sim';
 import { cycles } from './cycles';
 import type { Activity, Comm, DigActivity, DropRule, Outcome, Policy, Settings, Sim } from './types';
@@ -213,7 +213,134 @@ function knownLeft(s: Sim) {
   return ore;
 }
 
+/**
+ * Hidden in Plain Sight: how many times each hauler was caught, on average, by coat. null with only one coat, or where
+ * the coats changed mid-run, as the catches before then were of another mix.
+ */
+export function catchesPerHauler(s: Sim): { dark: number; pale: number } | null {
+  if (!s.level.camo || s.changeLog.some((c) => c.keys.includes('dark'))) return null;
+  const haulers = s.agents.filter((a) => a.coat !== null);
+  const dark = haulers.filter((a) => a.coat === 1).length;
+  if (!dark || dark === haulers.length) return null;
+  return { dark: s.trace.caught.dark / dark, pale: s.trace.caught.pale / (haulers.length - dark) };
+}
+
+/** Hidden in Plain Sight: each rich deposit that has run dry so far, in order: when, where on the field, and on which ground. */
+export function dryDeposits(s: Sim): { t: number; place: 'north' | 'middle' | 'south'; ground: 'pale sand' | 'dark ground' }[] {
+  if (!s.level.camo || !s.shade) return [];
+  const { h } = s.grid;
+  return s.trace.deposits
+    .filter((d) => d.emptied >= 0 && isRich(s.trace.deposits, d))
+    .sort((a, b) => a.emptied - b.emptied)
+    .map((d) => ({
+      t: d.emptied,
+      place: d.y < h / 3 ? 'north' : d.y > (2 * h) / 3 ? 'south' : 'middle',
+      ground: s.shade![s.grid.idx(d.x, d.y)] ? 'dark ground' : 'pale sand',
+    }));
+}
+
+/** Where the last of the ore lay, and what it did to a colony's camouflage (`lastOre`). Rates are per minute. */
+export interface LastOre {
+  /** The tick the last rich deposit on ground matching most of the coats ran dry. */
+  t: number;
+  /** The ground it lay on, and so most of the coats: 1 dark, 0 pale. The rich deposits left lay on the other. */
+  shade: 0 | 1;
+  /** Rich deposits on that ground. */
+  dried: number;
+  before: { evaded: number; caught: number };
+  after: { evaded: number; caught: number };
+}
+
+/** Shortest stretch of a run, in ticks, worth reading a rate from. */
+const RATE_SPAN = 30 * TPS;
+
+/**
+ * Hidden in Plain Sight: the moment the rich ore left lay only on ground that most of the coats stand out from, and how
+ * often haulers slipped past guards and were caught on either side of it. null where it never came, or where slipping
+ * past did not at least halve. Read from the trace, from the last change of coats until the rich ore was gone.
+ */
+export function lastOre(s: Sim): LastOre | null {
+  if (!s.level.camo || !s.shade) return null;
+  const haulers = s.agents.filter((a) => a.coat !== null);
+  const dark = haulers.filter((a) => a.coat === 1).length;
+  if (dark * 2 === haulers.length) return null;
+  const shade = dark * 2 > haulers.length ? 1 : 0;
+  const tr = s.trace;
+  const rich = tr.deposits.filter((d) => isRich(tr.deposits, d));
+  const on = (d: (typeof rich)[number]) => s.shade![s.grid.idx(d.x, d.y)];
+  const matching = rich.filter((d) => on(d) === shade);
+  const others = rich.filter((d) => on(d) !== shade);
+  if (!matching.length || !others.length) return null;
+  const dry = (ds: typeof rich) => Math.max(...ds.map((d) => (d.emptied >= 0 ? d.emptied : Infinity)));
+  const t = dry(matching);
+  const from = Math.max(0, ...s.changeLog.filter((c) => c.keys.includes('dark')).map((c) => c.t));
+  const to = Math.min(s.tick, dry(others));
+  if (t - from < RATE_SPAN || to - t < RATE_SPAN) return null;
+  const rates = (a: number, b: number) => {
+    const [i, j] = [Math.ceil(a / TRACE_EVERY), Math.ceil(b / TRACE_EVERY)];
+    const min = ((j - i) * TRACE_EVERY) / TPS / 60;
+    const caught = (k: number) => (tr.caughtHidden[k] ?? 0) + (tr.caughtShown[k] ?? 0);
+    return { evaded: ((tr.evadedSeries[j] ?? 0) - (tr.evadedSeries[i] ?? 0)) / min, caught: (caught(j) - caught(i)) / min };
+  };
+  const before = rates(from, t);
+  const after = rates(t, to);
+  // Too few slips to have fallen, or no real fall.
+  if (before.evaded < 4 || after.evaded * 2 > before.evaded) return null;
+  return { t, shade, dried: matching.length, before, after };
+}
+
 /** A plain-language account of the run, a few sentences long, built from what was recorded. */
+/** Lure: what the forgeries cost, in the observer's terms; no hauler knew which trails were forged. */
+/** Hidden in Plain Sight: the colony's coats, how often its haulers slipped past the guards, and how they were caught. */
+function camoStory(s: Sim): string[] {
+  const c = s.trace.caught;
+  const haulers = s.agents.filter((a) => a.coat !== null);
+  const dark = haulers.filter((a) => a.coat === 1).length;
+  const coats = dark === 0 ? 'Every hauler wore a pale coat' : dark === haulers.length ? 'Every hauler wore a dark coat' : `${dark} of ${haulers.length} haulers wore dark coats and the rest pale`;
+  const all = c.hidden + c.shown;
+  const out = [
+    `${coats}. Your haulers slipped past a guard unseen ${s.trace.evaded} times, their coat matching the ground. The guards caught them ${all} times, pushing them away or knocking their loads loose, and ${player(s).lost} ore fell.`,
+  ];
+  if (all)
+    out.push(
+      `${c.shown} of those catches were of haulers that stood out from the ground. The other ${c.hidden} were of haulers that matched it, caught by a guard that had caught one of that coat in the last ${s.level.camo!.image} s and was hunting it.`,
+    );
+  if (dark && dark < haulers.length && all) out.push(`By coat: ${c.dark} catches of dark-coated haulers, ${c.pale} of pale.`);
+  const last = lastOre(s);
+  if (last) {
+    const [coat, dry, left] = last.shade ? ['dark', 'dark ground', 'pale sand'] : ['pale', 'pale sand', 'dark ground'];
+    const often = (v: number) => (v < 0.5 ? 'less than once a minute' : Math.round(v) === 1 ? 'once a minute' : `${Math.round(v)} times a minute`);
+    out.push(
+      `Until the ${last.dried === 1 ? 'rich deposit' : 'last rich deposit'} on ${dry} ran dry at ${clock(last.t)}, your haulers slipped past ${often(last.before.evaded)} and were caught ${often(last.before.caught)}. ` +
+        `After that, the rich ore left lay on ${left}, where ${coat} coats stand out: they slipped past ${often(last.after.evaded)} and were caught ${often(last.after.caught)}. ` +
+        `Each catch also set a guard hunting that coat for another ${s.level.camo!.image} s, on any ground.`,
+    );
+  }
+  return out;
+}
+
+function lureStory(s: Sim): string[] {
+  const tr = s.trace;
+  const forgers = s.agents.filter((a) => a.role === 'forger').length;
+  if (!forgers) return ['The rival fielded no forgers, so every trail your haulers followed was real, and the two colonies were alike.'];
+  const c = player(s).cfg;
+  const lost = Math.round(tr.lureTicks / TPS / 60);
+  const haulers = s.agents.filter((a) => !a.fleet && a.role === 'hauler').length;
+  const whole = (haulers * s.tick) / TPS / 60;
+  const peak = Math.max(0, ...tr.onLure.filter((v) => v !== undefined));
+  const out = [
+    `${forgers} of the rival's agents were forgers, carrying nothing and laying your scent out to nothing. Your haulers followed a false trail to its end ${tr.misled} times, and lost ${lost} hauler-minutes to false trails, on them or astray after them: ${Math.round((lost / (whole || 1)) * 100)}% of all their time. At the worst moment ${peak} of ${haulers} were on a false trail at once.`,
+  ];
+  const real = tr.deadEnds - tr.misled;
+  if (real > 0) out.push(`Real trails led to nothing too, ${real} times: a trail fades, or its deposit runs out, and a hauler at its end cannot tell that from a forgery.`);
+  out.push(
+    c.doubt
+      ? `After each dead end a hauler ignored every trail for ${c.doubt} s, real ones too, and searched on its own.`
+      : 'Your haulers never doubted: each one followed the next trail it smelled, forged or not.',
+  );
+  return out;
+}
+
 export function story(s: Sim): string[] {
   const out: string[] = [];
   const tr = s.trace;
@@ -238,6 +365,8 @@ export function story(s: Sim): string[] {
     );
   }
   if (s.level.route) out.push(...roadStory(s));
+  if (s.level.lure) out.push(...lureStory(s));
+  if (s.level.camo) out.push(...camoStory(s));
   if (s.level.growth) out.push(...colonyStory(s));
 
   // Finding the ore. On a surveyed map everyone knew where it was from the start, so there is no news story.
@@ -431,7 +560,20 @@ export function variantsFor(s: Sim): Variant[] {
   if (fixed.comm === undefined)
     for (const comm of ['silent', 'trails', 'radio'] as Comm[])
       if (comm !== c.comm) out.push({ label: `${COMM_NAME[comm]} instead of ${COMM_NAME[c.comm]}`, patch: { comm } });
-  if (hasRival(s.level)) {
+  if (s.level.lure) {
+    // Lure: how long haulers doubt, and how many forgers the rival fields (a setting of the world).
+    const d = c.doubt ?? 0;
+    for (const doubt of [0, 10, 20, 60]) if (doubt !== d) out.push({ label: doubt ? `Haulers doubt trails for ${doubt} s` : 'Haulers always trust a trail', patch: { doubt } });
+    const f = c.forgers ?? 0;
+    for (const forgers of [0, 1, 6]) if (forgers !== f) out.push({ label: forgers ? `${forgers} of the rival's ${s.level.budget} are forgers` : 'No forgers: the rival all scouts and haulers', patch: { forgers } });
+    if (c.trailPick === 'always') out.push({ label: 'At a fork, haulers usually take the stronger branch', patch: { trailPick: 'likely' } });
+    else out.push({ label: 'At a fork, haulers always take the strongest branch', patch: { trailPick: 'always' } });
+  } else if (s.level.camo) {
+    // Hidden in Plain Sight: the share of dark coats.
+    const d = c.dark ?? 0.5;
+    const NAME: Record<string, string> = { 0: 'Every hauler in a pale coat', 0.25: 'A quarter of the haulers in dark coats', 0.5: 'Half the haulers in dark coats', 0.75: 'Three quarters of the haulers in dark coats', 1: 'Every hauler in a dark coat' };
+    for (const dark of [0, 0.25, 0.5, 0.75, 1]) if (Math.abs(dark - d) > 0.03) out.push({ label: NAME[dark], patch: { dark } });
+  } else if (hasRival(s.level)) {
     const STANCE = { passive: 'A passive rival', pushy: 'A pushy rival', hostile: 'A hostile rival' } as const;
     out.push({ label: c.contest === 'share' ? 'Haulers that keep clear of the rival' : 'Haulers that work alongside the rival', patch: { contest: c.contest === 'share' ? 'avoid' : 'share' } });
     for (const rival of ['passive', 'pushy', 'hostile'] as const)

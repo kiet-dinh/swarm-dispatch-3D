@@ -100,7 +100,8 @@ export const LEVELS: Level[] = [
     quota: 42,
     time: 100,
     budget: 14,
-    defaults: { comm: 'trails', crew: { scout: 2 }, curiosity: 0.15, memory: 60, policy: 1, range: 12, hops: 0, spacing: 10, pileLimit: 40, collapse: 0, avoidPaths: true, drop: 'heap', threshold: 40, spread: 0.5, gap: 0.5, board: 'none', rival: 'passive', contest: 'share', prior: 'none', aggression: 'passive', pick: 'spread' },
+    // Curiosity 0.1: with haulers that usually take the stronger branch, 0.15 left the mission's own seed even.
+    defaults: { comm: 'trails', crew: { scout: 2 }, curiosity: 0.1, memory: 60, policy: 1, range: 12, hops: 0, spacing: 10, pileLimit: 40, collapse: 0, avoidPaths: true, drop: 'heap', threshold: 40, spread: 0.5, gap: 0.5, board: 'none', rival: 'passive', contest: 'share', prior: 'none', aggression: 'passive', pick: 'spread' },
     build(g) {
       g.setBase(4, 14);
       g.blob(12, 8, 3); g.blob(14, 20, 3); g.blob(24, 10, 2); g.blob(28, 20, 3); g.blob(34, 12, 2); g.blob(20, 14, 2);
@@ -124,7 +125,9 @@ export const LEVELS: Level[] = [
     goal: 'Deliver 40 ore. Everything valuable is on the far side of a narrow gap in the rock.',
     brief: 'Two agents meeting head-on at the gap both want the same cell. Shuffle makes a held agent yield for a while; Priority gives loaded haulers precedence over empty agents.',
     quota: 40,
-    time: 170,
+    // 210 s: with haulers that usually take the stronger branch, Shuffle needs longer to bring 40 ore through the gap
+    // (the mission's own seed at 206 s); Priority still finishes in about 110.
+    time: 210,
     budget: 14,
     defaults: { comm: 'trails', crew: { scout: 2 }, curiosity: 0.1, memory: 60, policy: 1, range: 12, hops: 0, spacing: 10, pileLimit: 40, collapse: 0, avoidPaths: true, drop: 'heap', threshold: 40, spread: 0.5, gap: 0.5, board: 'none', rival: 'passive', contest: 'share', prior: 'none', aggression: 'passive', pick: 'spread' },
     build(g) {
@@ -669,6 +672,113 @@ export const LEVELS: Level[] = [
       g.rect(26, 0, 40, 6); g.rect(26, 10, 40, 17); g.rect(26, 25, 40, 32); g.rect(26, 36, 40, 41);
       for (const [x, y] of [[33, 8], [33, 21], [33, 34]]) g.dep(x, y, 1, 40, { per: 28 });
       for (const [x, y] of [[14, 12], [14, 30], [52, 12], [52, 30]]) g.dep(x, y, 0, 10, { per: 8 });
+    },
+  },
+  {
+    id: 'lure',
+    name: 'Lure',
+    concept: 'Aggressive mimicry',
+    complexity: {
+      rank: 4,
+      profile: {
+        environment: { level: 2, note: 'One field shared with a rival, the same from either side: a small deposit by each base, rich ore between them.' },
+        agents: { level: 3, note: 'Two colonies of scouts and haulers. Some of the rival\'s agents are forgers, which lay your scent and carry nothing.' },
+        purpose: { level: 2, note: 'No quota: your share of the field.' },
+        connectivity: { level: 3, note: 'Scent trails your haulers cannot tell from forgeries.' },
+        time: { level: 2, note: 'Ten minutes, or until the field is mined out: long enough to watch the gap between the colonies open.' },
+      },
+    },
+    goal: 'An experiment, with no quota. A rival colony mines the same field, and some of its agents are forgers: they lay false trails in your scent, and your haulers cannot tell them from real ones. Watch what the forgeries cost your colony, decide how long a hauler stops trusting trails after one leads it to nothing, and see how the answer changes with the number of forgers.',
+    brief: 'Two colonies, alike but for one thing, mine one field until it is gone. Each one\'s scouts find ore and walk it home as a scent trail, and its haulers follow its own scent outward. Some of the rival\'s agents are forgers instead of haulers. They know where your base is, they can smell your scent, and they lay more of it: a strong false branch off a real trail near your base, out to empty ground. Your haulers smell only scent; they cannot tell the false from the real. On the map, a false trail has your trail\'s color with a red stripe, a forger is a red hook in your trail\'s color, and a hauler a false trail has led astray carries the same red stripe until it has ore in mind again: only you can see the difference. Set how long a hauler that followed a trail to nothing ignores trails afterwards, and how many of the rival\'s 16 agents are forgers.',
+    quota: 0,
+    time: 600,
+    budget: 16,
+    size: 'medium',
+    roles: ['scout', 'hauler'],
+    // The rival is your equal (it follows your rules), but for its forgers, which take haulers' places, and its own trust:
+    // nobody forges its trails, so it never doubts.
+    fleets: [{ name: 'Rival', base: [60, 21], opponent: true, roles: ['scout', 'hauler', 'forger'], defaults: { crew: { forger: 3 }, doubt: 0 } }],
+    lure: { lay: 16, length: [50, 70], near: 8, smell: 0.6, rest: 0, cap: 16 },
+    rivalOnly: true,
+    endsMinedOut: true,
+    experiment: {
+      question: 'What do a rival\'s forgers cost your colony, and how long should a hauler stop trusting trails after one leads it to nothing?',
+      look: [
+        'The false trails, striped red: where do they branch off, and how many of your haulers take them?',
+        'Each colony\'s ore, over time: when does the rival pull ahead, and how much of your haulers\' time do the false trails take?',
+        'Run it with no doubt, a little, and a lot. Which wins the larger share of the field, and why not the most doubt?',
+        'Now try no forgers, and then 8. Do more forgers always help the rival, and does doubt still pay?',
+        'Set haulers to always take the strongest branch at a fork: are they easier to lure?',
+      ],
+    },
+    fixed: { comm: 'trails', crew: { scout: 2 }, curiosity: 0.1, memory: 60, policy: 1, range: 12, hops: 0, rival: 'passive', contest: 'share' },
+    defaults: {
+      comm: 'trails', crew: { scout: 2 }, curiosity: 0.1, memory: 60, policy: 1, range: 12, hops: 0, spacing: 10, pileLimit: 40,
+      collapse: 0, avoidPaths: true, drop: 'heap', threshold: 40, spread: 0.5, gap: 0.5, board: 'none', rival: 'passive',
+      contest: 'share', prior: 'none', aggression: 'passive', pick: 'spread', doubt: 0, forgers: 3,
+    },
+    // Contested Ground's field, the same from either side so only the forgers make the colonies differ. Scarce enough
+    // that ore one colony does not bring home, the other can (so the time forgeries cost one is the other's gain),
+    // and big enough to last most of the run.
+    build(g) {
+      g.setBase(6, 21);
+      g.blob(12, 14, 2); g.blob(12, 28, 2); g.blob(22, 9, 2); g.blob(22, 33, 2);
+      g.blob(44, 9, 2); g.blob(44, 33, 2); g.blob(54, 14, 2); g.blob(54, 28, 2);
+      g.blob(26, 21, 1); g.blob(40, 21, 1); g.blob(33, 3, 1); g.blob(33, 39, 1);
+      g.dep(16, 21, 1, 25); g.dep(50, 21, 1, 25);
+      g.dep(33, 9, 1, 170); g.dep(33, 21, 1, 170); g.dep(33, 33, 1, 170);
+    },
+  },
+  {
+    id: 'hidden-in-plain-sight',
+    name: 'Hidden in Plain Sight',
+    concept: 'Camouflage',
+    complexity: {
+      rank: 4,
+      profile: {
+        environment: { level: 2, note: 'One field shared with a hostile rival, on two shades of ground: dark rock and pale sand.' },
+        agents: { level: 3, note: 'Your scouts and haulers, dark-coated or pale; the rival\'s guards, which learn what to look for.' },
+        purpose: { level: 2, note: 'No quota: your share of the field.' },
+        connectivity: { level: 3, note: 'Scent trails, and guards that see a hauler from further off when it stands out from the ground.' },
+        time: { level: 2, note: 'Seven minutes, or until the field is mined out.' },
+      },
+    },
+    goal: 'An experiment, with no quota. A hostile rival\'s guards knock loads out of your haulers, but a guard cannot see a hauler that matches the ground under it, unless it is looking for that coat. Choose how many of your haulers wear dark coats and how many pale.',
+    brief: 'Two colonies mine one field until it is gone. The rival\'s five guards hold its deposits, push your haulers away and knock the load out of any loaded one they catch. The ground is in two shades, dark rock and pale sand. A guard sees a hauler whose coat stands out from the ground from 7 cells, but cannot see one that matches the ground at all. A guard that has just caught a hauler looks for that coat for 30 s, and spots it on any ground. Set the share of your haulers with dark coats.',
+    quota: 0,
+    time: 420,
+    budget: 16,
+    size: 'medium',
+    roles: ['scout', 'hauler'],
+    // The rival is your equal (it follows your rules), but for its guards, which knock loads loose.
+    fleets: [{ name: 'Rival', base: [60, 21], opponent: true, roles: ['scout', 'hauler', 'guard'], defaults: { crew: { guard: 5 }, contest: 'share' } }],
+    camo: { near: 0, image: 30 },
+    rivalOnly: true,
+    endsMinedOut: true,
+    experiment: {
+      question: 'Which coats should your haulers wear, when guards cannot see a hauler that matches the ground, but look hardest for the coat they last caught?',
+      look: [
+        'The two shades of ground: where do the deposits lie, and where do the guards wait?',
+        'Your haulers drawn faint while they match the ground: hidden from every guard not hunting their coat.',
+        'Loads lost by haulers that matched the ground, and by haulers that stood out.',
+        'Run it all dark, all pale, and half and half. Which takes the larger share, and why not the coat that matches the most ground?',
+      ],
+    },
+    fixed: { comm: 'trails', crew: { scout: 2 }, curiosity: 0.1, memory: 60, policy: 1, range: 12, hops: 0, rival: 'hostile', contest: 'share' },
+    defaults: {
+      comm: 'trails', crew: { scout: 2 }, curiosity: 0.1, memory: 60, policy: 1, range: 12, hops: 0, spacing: 10, pileLimit: 40,
+      collapse: 0, avoidPaths: true, drop: 'heap', threshold: 40, spread: 0.5, gap: 0.5, board: 'none', rival: 'hostile',
+      contest: 'share', prior: 'none', aggression: 'passive', pick: 'spread', dark: 0.5,
+    },
+    // Contested Ground's field, the same from either side, on two shades of ground.
+    build(g) {
+      g.setBase(6, 21);
+      g.blob(12, 14, 2); g.blob(12, 28, 2); g.blob(22, 9, 2); g.blob(22, 33, 2);
+      g.blob(44, 9, 2); g.blob(44, 33, 2); g.blob(54, 14, 2); g.blob(54, 28, 2);
+      g.blob(26, 21, 1); g.blob(40, 21, 1); g.blob(33, 3, 1); g.blob(33, 39, 1);
+      g.shade(33, 9, 6); g.shade(33, 33, 6);
+      g.dep(16, 21, 1, 12); g.dep(50, 21, 1, 12);
+      g.dep(33, 9, 1, 70); g.dep(33, 21, 1, 70); g.dep(33, 33, 1, 70);
     },
   },
 ];

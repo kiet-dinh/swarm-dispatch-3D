@@ -11,6 +11,7 @@ import {
   camera3dTo2d,
   cellToWorld,
   clampCamera3d,
+  fillShadeRgba,
   fitCamera3d,
   shouldPreserveCameraOnSimChange,
   worldToCell,
@@ -289,5 +290,41 @@ describe('resource disposal tracking and read-only Sim invariant', () => {
     expect(sim.terrainV).toBe(beforeTerrainV);
     expect(sim.shown).toEqual(beforeShown);
     expect(sim.agents.map((a) => ({ id: a.id, x: a.x, y: a.y, rx: a.rx, ry: a.ry }))).toEqual(beforeAgents);
+  });
+
+  it('tracks Camouflage shade ground in TerrainCache3D and gates fillShadeRgba by Visibility', () => {
+    const idx = LEVELS.findIndex((l) => l.id === 'hidden-in-plain-sight');
+    expect(idx).toBeGreaterThanOrEqual(0);
+    const sim = createSim(LEVELS[idx], withDefaults(LEVELS[idx]), levelSeed(idx));
+    expect(sim.shade).not.toBeNull();
+
+    const cache = new TerrainCache3D();
+    const camoPalette = { ...PALETTE, sand: '#d6c6a5', shade: '#4c4640' };
+    const snap1 = cache.update(sim, camoPalette, null);
+    expect(snap1.changed).toBe(true);
+    expect(snap1.hasShade).toBe(true);
+
+    // Changing sand/shade palette invalidates the cache.
+    const snap2 = cache.update(sim, { ...camoPalette, shade: '#33302c' }, null);
+    expect(snap2.changed).toBe(true);
+
+    const rgba = new Uint8Array(sim.grid.size * 4);
+    const sand: [number, number, number] = [214, 198, 165];
+    const shade: [number, number, number] = [76, 70, 64];
+    const fog: [number, number, number] = [10, 14, 18];
+    fillShadeRgba(sim, sim.shown, sand, shade, fog, rgba);
+
+    const seenPale = sim.shade!.findIndex((v, i) => v === 0 && sim.shown[i] === 1);
+    const seenDark = sim.shade!.findIndex((v, i) => v === 1 && sim.shown[i] === 1);
+    const unseen = sim.shown.findIndex((v) => v === 0);
+    if (seenPale >= 0) {
+      expect([rgba[seenPale * 4], rgba[seenPale * 4 + 1], rgba[seenPale * 4 + 2]]).toEqual(sand);
+    }
+    if (seenDark >= 0) {
+      expect([rgba[seenDark * 4], rgba[seenDark * 4 + 1], rgba[seenDark * 4 + 2]]).toEqual(shade);
+    }
+    if (unseen >= 0) {
+      expect([rgba[unseen * 4], rgba[unseen * 4 + 1], rgba[unseen * 4 + 2]]).toEqual(fog);
+    }
   });
 });

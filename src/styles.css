@@ -44,6 +44,11 @@
   --rock: #2b3d47;
   /* Loose rubble haulers can dig through: warmer and lighter than solid rock. */
   --rubble: #5e4c3c;
+  /* Camouflage: the two shades of ground, and the coats that match them. */
+  --sand: #5a5140;
+  --shade: #070d10;
+  --coat-pale: #8f8262;
+  --coat-dark: #10181c;
   --on-accent: #1b1503;
   --on-ink: #0b1115;
   --overlay: rgba(7, 12, 15, 0.78);
@@ -89,8 +94,10 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .hud { display: grid; grid-template-columns: 2fr repeat(4, 1fr); gap: 8px; }
 .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 3px; padding: 8px 10px; min-width: 0; }
 .stat-label { display: block; font: 500 10px/1.2 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--mute); }
-.stat output { display: block; font: 600 20px/1.3 var(--font-display); font-variant-numeric: tabular-nums; }
-.stat output small { font: 400 12px var(--font-mono); color: var(--mute); }
+/* A tile never wraps: a figure that grows would otherwise take a second line, and the whole strip would jump. A tile's
+   second line (Sub) is always on a line of its own, so every tile keeps one height. What does not fit ends in an ellipsis. */
+.stat output { display: block; font: 600 20px/1.3 var(--font-display); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat output small { display: block; font: 400 12px/1.4 var(--font-mono); color: var(--mute); overflow: hidden; text-overflow: ellipsis; }
 /* A tile with more to say than a figure is twice as wide. */
 .stat.wide { grid-column: span 2; }
 .bar { height: 5px; background: var(--line); margin-top: 4px; position: relative; overflow: hidden; }
@@ -197,6 +204,11 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .profile-table caption { text-align: left; font: 500 10px var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--mute); padding-bottom: 6px; }
 .profile-table th, .profile-table td { padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
 .profile-table thead th { font: 500 11px var(--font-display); color: var(--mute); }
+.profile-table .sort-btn { all: unset; cursor: pointer; display: inline-flex; align-items: baseline; gap: 4px; font: inherit; color: inherit; }
+.profile-table .sort-btn:hover, .profile-table th[aria-sort] .sort-btn { color: var(--ink); }
+.profile-table .sort-btn:focus-visible { outline: 1px solid var(--ink); outline-offset: 2px; }
+.profile-table .sort-mark { display: inline-block; width: 1em; font-size: 9px; }
+.profile-table .mission-no { display: inline-block; min-width: 2.2ch; color: var(--mute); font: 500 11px var(--font-mono); }
 .profile-table tbody th { font: 600 13px var(--font-display); }
 .profile-table tbody tr[aria-current='true'] th { color: var(--scout); }
 .profile-table td { cursor: help; }
@@ -233,6 +245,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .chart .series { fill: none; stroke: var(--s1); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .chart .series-end { fill: var(--s1); stroke: var(--panel); stroke-width: 2; }
 .chart .moment { stroke: var(--mute); stroke-width: 1.5; }
+.chart .phase-edge { stroke: var(--panel); stroke-width: 2.5; }
 .chart .phase-mark { stroke: var(--mute); stroke-width: 1; stroke-dasharray: 2 3; opacity: 0.8; }
 .chart .moment.on { stroke: var(--ink); stroke-width: 2.5; }
 .chart .cross { stroke: var(--ink); stroke-width: 1; opacity: 0.6; }
@@ -342,6 +355,13 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .v-shown .lesson-tag { color: var(--good); }
 .v-against .lesson-tag { color: var(--ore); }
 .lesson-check .note { margin: 0; }
+/* The research behind the idea: findings, each with its sources linked. */
+.research h4 { font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--mute); font-weight: 600; margin: 4px 0 6px; }
+.research > ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; max-width: 68ch; }
+.research p { margin: 0; font-size: 13.5px; line-height: 1.5; }
+.research .sources { list-style: none; margin: 3px 0 0; padding: 0; color: var(--mute); font-size: 12px; line-height: 1.45; }
+.research a { color: var(--ink); text-decoration: underline; text-decoration-color: var(--mute); text-underline-offset: 2px; }
+.research a:hover, .research a:focus-visible { text-decoration-color: var(--ink); }
 .mission .st.lab { font: 500 10px var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--mute); }
 
 .table-scroll { overflow-x: auto; }
@@ -476,3 +496,22 @@ input[type='range'] { width: 100%; accent-color: var(--scout); margin: 2px 0; }
 .logbox .r { color: var(--danger); font-weight: 600; }
 .logbox .fb { color: var(--fleet-b); font-weight: 500; }
 .logbox li.rival span { color: var(--danger); }
+
+/* Lure: haulers on a false trail, drawn as the map draws one (trail color, red stripe), and the time lost to them. */
+.chart .camo-caught { fill: none; stroke: var(--danger); stroke-width: 2; stroke-linejoin: round; }
+.chart .camo-evaded { fill: none; stroke: var(--hauler); stroke-width: 2; stroke-linejoin: round; }
+.legend-row .camo-caught-key { background: var(--danger); }
+.legend-row .camo-evaded-key { background: var(--hauler); }
+/* What the guards are hunting: the coats' own colours. A dark coat is nearly the panel's colour, so its area is outlined. */
+.chart .hunt-pale { fill: var(--coat-pale); }
+.chart .hunt-dark { fill: var(--coat-dark); stroke: var(--ink); stroke-width: 1; }
+.legend-row .hunt-pale-key { background: var(--coat-pale); }
+.legend-row .hunt-dark-key { background: var(--coat-dark); box-shadow: inset 0 0 0 1px var(--ink); }
+.chart .even-line { stroke: var(--mute); stroke-width: 1; stroke-dasharray: 4 3; }
+.chart .share-behind { fill: var(--danger); opacity: 0.28; }
+.chart .share-ahead { fill: var(--s1); opacity: 0.22; }
+.chart .lure-fill { fill: var(--trail); opacity: 0.55; }
+.chart .lure-stripe { stroke: var(--danger); stroke-width: 2; }
+.chart .lure-area { stroke: var(--danger); stroke-width: 1; }
+.chart .series.lure-lost { stroke: var(--danger); }
+.chart .chart-sub { font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--mute); font-weight: 600; margin: 8px 0 2px; }

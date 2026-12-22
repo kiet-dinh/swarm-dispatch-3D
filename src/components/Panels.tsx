@@ -1,6 +1,6 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { DIG, FILLER, GENE, ROLES, ROLE_LIST, TASK, agentLabel, fleetPlan, fleetSize, linkCost, radioCost, rolesOf, thresholdOf, vision, cfgOf, rivalFleet } from '../sim';
-import type { Agent, Board, Breed, Comm, Config, Contest, DropRule, Evolve, Growth, Level, Policy, Report, RivalStance, Role, Settings, Sim } from '../sim';
+import type { Agent, Board, Breed, Comm, Config, Contest, DropRule, Evolve, Growth, Level, Policy, Report, RivalStance, Role, Settings, Sim, TrailPick } from '../sim';
 import { Segmented } from './Segmented';
 
 const DROP_NOTE: Record<DropRule, string> = {
@@ -268,6 +268,7 @@ export function CommsPanel({ sim, fleet = 0, configure }: ConfigProps) {
           onChange={(e) => configure({ memory: Number(e.target.value) })}
         />
       </Ctl>
+      <TrailPickCtl sim={sim} fleet={fleet} configure={configure} />
       <Ctl dim={c.comm !== 'radio'} fixed={isFixed(sim, 'range')}>
         <div className="row">
           <label htmlFor="range">{byRole ? 'Hauler radio' : 'Radio range'}</label>
@@ -539,6 +540,118 @@ export function RivalPanel({ sim, fleet = 0, configure }: ConfigProps) {
         />
         <div className="note">{CONTEST_NOTE[c.contest]}</div>
       </Ctl>
+    </section>
+  );
+}
+
+const TRAIL_PICK_NOTE: Record<TrailPick, string> = {
+  likely: 'A hauler at a fork picks at random, more likely the stronger-smelling branch: twice the scent, twice as likely. This is how ants are usually modelled. Most haulers follow the busy trail, and a few try the others.',
+  always: 'A hauler at a fork always takes the strongest-smelling branch. Haulers crowd onto one route, and a strong trail always wins, false or not.',
+};
+
+/** How a hauler on trails picks a branch at a fork: usually the stronger, or always the strongest. */
+function TrailPickCtl({ sim, fleet = 0, configure }: ConfigProps) {
+  const c = sim.fleets[fleet].cfg;
+  const pick = c.trailPick ?? 'likely';
+  return (
+    <Ctl dim={c.comm !== 'trails'} fixed={isFixed(sim, 'trailPick')}>
+      <div className="row">
+        <span>At a fork in the trail</span>
+        <b>{pick === 'always' ? 'always the strongest' : 'usually the stronger'}</b>
+      </div>
+      <Segmented<TrailPick>
+        label="Which branch a hauler takes at a fork in the trail"
+        value={pick}
+        onChange={(trailPick) => configure({ trailPick })}
+        options={[
+          { value: 'likely', label: 'Usually the stronger' },
+          { value: 'always', label: 'Always the strongest' },
+        ]}
+      />
+      <div className="note">{TRAIL_PICK_NOTE[pick]}</div>
+    </Ctl>
+  );
+}
+
+/**
+ * Lure: how long a hauler doubts trails after one led it to nothing, and how many of the rival's agents are forgers (a
+ * setting of the world). Nothing tells a hauler a trail was forged: it only knows that a trail ended in nothing.
+ */
+export function LurePanel({ sim, configure }: ConfigProps) {
+  const c = sim.fleets[0].cfg;
+  const doubt = c.doubt ?? 0;
+  const forgers = c.forgers ?? 0;
+  const r = rivalFleet(sim);
+  const count = (fleet: number, role: string) => sim.agents.filter((a) => a.fleet === fleet && a.role === role).length;
+  const most = sim.level.budget - 3;
+  return (
+    <section className="panel">
+      <h3>
+        <em>L</em>Trust and the forgers
+      </h3>
+      <div className="note">
+        Your colony: {count(0, 'scout')} scouts and {count(0, 'hauler')} haulers. The rival: {r ? count(r.id, 'scout') : 0} scouts,{' '}
+        {r ? count(r.id, 'hauler') : 0} haulers and {r ? count(r.id, 'forger') : 0} forgers. Each forger takes a hauler's place: it carries no ore,
+        and lays your scent where there is none to find.
+      </div>
+      <div className="ctl">
+        <div className="row">
+          <label htmlFor="lure-doubt">Doubt after a dead end</label>
+          <b>{doubt ? `${doubt} s` : 'none'}</b>
+        </div>
+        <input type="range" id="lure-doubt" min={0} max={120} step={5} value={doubt} onChange={(e) => configure({ doubt: Number(e.target.value) })} />
+        <div className="note">
+          {doubt
+            ? `A hauler that followed a trail to nothing ignores every trail for ${doubt} s, real ones too, and searches on its own.`
+            : 'A hauler that followed a trail to nothing follows the next trail it smells, at once.'}{' '}
+          It cannot tell a forged trail from a real one; it only knows the last one ended in nothing. The rival's haulers never doubt: nobody forges their trails.
+        </div>
+      </div>
+      <TrailPickCtl sim={sim} configure={configure} />
+      <div className="ctl">
+        <div className="row">
+          <label htmlFor="lure-forgers">Rival forgers</label>
+          <b>{forgers} of {sim.level.budget}</b>
+        </div>
+        <input type="range" id="lure-forgers" min={0} max={most} step={1} value={Math.min(forgers, most)} onChange={(e) => configure({ forgers: Number(e.target.value) })} />
+        <div className="note">A setting of the world: how many of the rival's agents are forgers rather than haulers. A few forgers cost your haulers time, and on a shared field the rival takes the ore they miss. More are not better: each one is a hauler the rival does without.</div>
+      </div>
+    </section>
+  );
+}
+
+/**
+ * Hidden in Plain Sight: how many of your haulers wear dark coats, the rest pale. How the colony is built: a coat tells
+ * nobody anything, it only decides what a guard can see against the ground.
+ */
+export function CoatPanel({ sim, configure }: ConfigProps) {
+  const c = sim.fleets[0].cfg;
+  const r = rivalFleet(sim);
+  const count = (fleet: number, role: string) => sim.agents.filter((a) => a.fleet === fleet && a.role === role).length;
+  const n = count(0, 'hauler');
+  const dark = Math.round((c.dark ?? 0.5) * n);
+  const camo = sim.level.camo!;
+  return (
+    <section className="panel">
+      <h3>
+        <em>L</em>Coats and the ground
+      </h3>
+      <div className="note">
+        Your colony: {count(0, 'scout')} scouts and {n} haulers. The rival: {r ? count(r.id, 'scout') : 0} scouts, {r ? count(r.id, 'hauler') : 0} haulers and{' '}
+        {r ? count(r.id, 'guard') : 0} guards, which knock the load out of any hauler of yours they catch.
+      </div>
+      <div className="ctl">
+        <div className="row">
+          <label htmlFor="coat-dark">Dark coats</label>
+          <b>{dark} of {n} haulers</b>
+        </div>
+        <input type="range" id="coat-dark" min={0} max={n} step={1} value={dark} onChange={(e) => configure({ dark: n ? Number(e.target.value) / n : 0.5 })} />
+        <div className="note">
+          {dark === 0 ? 'Every hauler wears a pale coat.' : dark === n ? 'Every hauler wears a dark coat.' : `${dark} haulers wear dark coats and ${n - dark} pale.`} A guard
+          cannot see a hauler whose coat matches the ground under it{camo.near ? ` from more than ${camo.near} cells` : ''}, unless it caught one of that coat in
+          the last {camo.image} s and is looking for it. One that stands out it sees from 7 cells.
+        </div>
+      </div>
     </section>
   );
 }

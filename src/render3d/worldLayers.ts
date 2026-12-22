@@ -1,4 +1,4 @@
-import { PING_TICKS, TPS, cfgOf, player, reach, rivalFleet } from '../sim';
+import { PING_TICKS, TPS, cfgOf, huntedCoat, player, reach, rivalFleet } from '../sim';
 import type { Agent, Deposit, Fleet, Sim } from '../sim';
 import type { Speed } from '../game/frame';
 import { isSnappedSpeed } from './agentMirror';
@@ -35,6 +35,8 @@ export interface WorldLayersPalette {
   radio: string;
   ore: string;
   beacon: string;
+  coatPale: string;
+  coatDark: string;
 }
 
 export interface WorldLayersUpdateOptions {
@@ -134,12 +136,24 @@ export function beaconArcPoint<P extends { x: number; y: number; z: number }>(
   return out;
 }
 
+export interface ProjectedGuardSearchImage {
+  wx: number;
+  wz: number;
+  coat: 0 | 1;
+  /** 0..1 fraction of the guard's search-image window remaining. */
+  left: number;
+  color: string;
+}
+
 export interface WorldLayersSnapshot {
   /** Seconds of unpaused animation at any speed, for scent shimmer and Beacon pulses. */
   signalSec: number;
   /** Packed [wx, wz, alpha, colorSlot, ...] for Fleet scent trail Signals. */
   scentData: Float32Array;
   scentCount: number;
+  /** Packed [wx, wz, alpha, ...] for forged scent observer tells (Lure). */
+  forgedScentData: Float32Array;
+  forgedScentCount: number;
   /** Packed [wx, wz, alpha, ...] for worn path Stigmergy on Rubble maps. */
   wearData: Float32Array;
   wearCount: number;
@@ -171,6 +185,12 @@ export interface WorldLayersSnapshot {
   /** Reusable pool of planted Beacon network link Signals (valid indices: 0 .. beaconLinkCount - 1). */
   beaconLinks: readonly ProjectedBeaconLink[];
   beaconLinkCount: number;
+  /** Packed [x1, z1, x2, z2, ...] for Camouflage rival guard sight lines to spotted player haulers. */
+  guardSightLines: Float32Array;
+  guardSightLineCount: number;
+  /** Reusable pool of Camouflage rival guard search-image rings (valid indices: 0 .. guardSearchImageCount - 1). */
+  guardSearchImages: readonly ProjectedGuardSearchImage[];
+  guardSearchImageCount: number;
 }
 
 function fleetHue(s: Sim, fleetId: number, ownColor: string, palette: WorldLayersPalette): string {
@@ -245,6 +265,7 @@ export class WorldLayers3D {
   private lastTick = -1;
   private tickElapsedMs = 0;
   private scentData = new Float32Array(0);
+  private forgedScentData = new Float32Array(0);
   private wearData = new Float32Array(0);
   private surveyCoords = new Float32Array(0);
   private surveyGridW = -1;
@@ -261,6 +282,8 @@ export class WorldLayers3D {
   private signalSec = 0;
   private radioPingPool: ProjectedRadioPing[] = [];
   private beaconLinkPool: ProjectedBeaconLink[] = [];
+  private guardSightLines = new Float32Array(0);
+  private guardSearchPool: ProjectedGuardSearchImage[] = [];
   private drawnPingX: number[] = [];
   private drawnPingY: number[] = [];
   private plantedScratch: Agent[] = [];
@@ -346,19 +369,23 @@ export class WorldLayers3D {
     const halfH = h / 2;
 
     // 1. Fleet scent trails (Signals): per-Fleet color and intensity matching 2D, filtered by View Fleet Visibility.
+    // Where forgers work (Lure), forged scent is added to the fleet's own scent AND emitted separately as a red observer tell.
     let scentOffset = 0;
+    let forgedScentOffset = 0;
     for (let fi = 0; fi < s.fleets.length; fi++) {
       const f = s.fleets[fi];
       if (vf != null && f.id !== vf) continue;
       const colorSlot = f.opponent ? SCENT_COLOR_DANGER : f.id > 0 ? SCENT_COLOR_FLEET_B : SCENT_COLOR_TRAIL;
       const ph = f.ph;
+      const forged = f.forged;
       for (let y = 0; y < h; y++) {
         const wz = y + 0.5 - halfH;
         const row = y * w;
         for (let x = 0; x < w; x++) {
           const i = row + x;
-          const p = ph[i];
-          if (p > 0.05 && seen[i] && !s.rock[i]) {
+          if (!seen[i] || s.rock[i]) continue;
+          const p = forged ? ph[i] + forged[i] : ph[i];
+          if (p > 0.05) {
             if (scentOffset + 4 > this.scentData.length) {
               this.scentData = growFloat32(this.scentData, scentOffset + 4, 1024);
             }
@@ -366,6 +393,17 @@ export class WorldLayers3D {
             this.scentData[scentOffset++] = wz;
             this.scentData[scentOffset++] = Math.min(0.75, 0.12 + p / 4);
             this.scentData[scentOffset++] = colorSlot;
+          }
+          if (forged) {
+            const v = forged[i];
+            if (v > 0.05) {
+              if (forgedScentOffset + 3 > this.forgedScentData.length) {
+                this.forgedScentData = growFloat32(this.forgedScentData, forgedScentOffset + 3, 512);
+              }
+              this.forgedScentData[forgedScentOffset++] = x + 0.5 - halfW;
+              this.forgedScentData[forgedScentOffset++] = wz;
+              this.forgedScentData[forgedScentOffset++] = Math.min(1, 0.6 + v / 4);
+            }
           }
         }
       }
@@ -640,10 +678,52 @@ export class WorldLayers3D {
       }
     }
 
+    // 9. Camouflage (Hidden in Plain Sight): rival guard sight lines to spotted player haulers & depleting search-image rings.
+    let guardSightOffset = 0;
+    let guardSearchImageCount = 0;
+    if (s.level.camo) {
+      const imageTicks = s.level.camo.image * TPS;
+      for (let ai = 0; ai < s.agents.length; ai++) {
+        const g = s.agents[ai];
+        if (g.role !== 'guard' || !s.fleets[g.fleet]?.opponent || !seen[s.grid.idx(g.x, g.y)]) continue;
+        const gx = g.x + 0.5 - halfW;
+        const gz = g.y + 0.5 - halfH;
+        for (const [id, rep] of g.mind.intruders) {
+          if (rep.hop || s.tick - rep.t > 2 || s.byId.get(id)?.fleet !== 0) continue;
+          if (guardSightOffset + 4 > this.guardSightLines.length) {
+            this.guardSightLines = growFloat32(this.guardSightLines, guardSightOffset + 4, 128);
+          }
+          this.guardSightLines[guardSightOffset++] = gx;
+          this.guardSightLines[guardSightOffset++] = gz;
+          this.guardSightLines[guardSightOffset++] = rep.x + 0.5 - halfW;
+          this.guardSightLines[guardSightOffset++] = rep.y + 0.5 - halfH;
+        }
+        const hunted = huntedCoat(s, g);
+        if (hunted !== null && g.image && imageTicks > 0) {
+          const left = Math.min(1, Math.max(0, (g.image.until - s.tick) / imageTicks));
+          if (left > 0) {
+            let slot = this.guardSearchPool[guardSearchImageCount];
+            if (!slot) {
+              slot = { wx: 0, wz: 0, coat: 0, left: 0, color: palette.coatPale };
+              this.guardSearchPool.push(slot);
+            }
+            slot.wx = gx;
+            slot.wz = gz;
+            slot.coat = hunted;
+            slot.left = left;
+            slot.color = hunted ? palette.coatDark : palette.coatPale;
+            guardSearchImageCount++;
+          }
+        }
+      }
+    }
+
     return {
       signalSec: this.signalSec,
       scentData: this.scentData,
       scentCount: scentOffset / 4,
+      forgedScentData: this.forgedScentData,
+      forgedScentCount: forgedScentOffset / 3,
       wearData: this.wearData,
       wearCount: wearOffset / 3,
       showSurveyGrid,
@@ -664,6 +744,10 @@ export class WorldLayers3D {
       radioPingCount,
       beaconLinks: this.beaconLinkPool,
       beaconLinkCount,
+      guardSightLines: this.guardSightLines,
+      guardSightLineCount: guardSightOffset / 4,
+      guardSearchImages: this.guardSearchPool,
+      guardSearchImageCount,
     };
   }
 }

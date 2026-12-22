@@ -203,6 +203,14 @@ export class AgentAnimation3D {
         pose.shieldFlare = Math.abs(Math.sin(snapshot.ambientTime * Math.PI * 4 + agent.id));
         pose.rigRoll = pose.shieldFlare * 0.16;
       }
+      if (agent.role === 'forger') {
+        if (agent.forging) {
+          pose.rigYaw = Math.sin(snapshot.ambientTime * 6 + agent.id) * 0.45;
+          pose.rigPitch = -0.18 + Math.sin(snapshot.ambientTime * 12 + agent.id) * 0.12;
+        } else {
+          pose.rigYaw = Math.sin(snapshot.ambientTime * 2.2 + agent.id) * 0.2;
+        }
+      }
       if (agent.blocked > 0) {
         pose.bodyPitch += Math.sin(snapshot.ambientTime * 36 + agent.id) * 0.04 * Math.min(1, agent.blocked / 4);
       }

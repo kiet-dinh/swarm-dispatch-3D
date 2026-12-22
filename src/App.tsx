@@ -11,7 +11,7 @@ import { LiveStrip } from './components/LiveStrip';
 import { RunReport } from './components/RunReport';
 import { Intro } from './components/Intro';
 import { introSeen, markIntroSeen } from './game/storage';
-import { BriefPanel, CommsPanel, DigPanel, FleetPanel, GrowthPanel, Inspector, PolicyPanel, RivalPanel, WorkPanel } from './components/Panels';
+import { BriefPanel, CommsPanel, DigPanel, FleetPanel, GrowthPanel, Inspector, LurePanel, CoatPanel, PolicyPanel, RivalPanel, WorkPanel } from './components/Panels';
 import { Segmented } from './components/Segmented';
 
 const SPEEDS: Speed[] = [1, 2, 4, 8, 16, 64, 'max'];
@@ -177,7 +177,9 @@ export default function App() {
             </>
           )}
           {/* Where colonies breed guards, the rival's stance comes from its alarm, not a setting: the colony panel shows it. */}
-          {rival && !sim.fleets[0].cfg.breed && <RivalPanel sim={sim} configure={g.configure} />}
+          {sim.level.lure && <LurePanel sim={sim} configure={g.configure} />}
+          {sim.level.camo && <CoatPanel sim={sim} configure={g.configure} />}
+          {rival && !sim.fleets[0].cfg.breed && !sim.level.lure && !sim.level.camo && <RivalPanel sim={sim} configure={g.configure} />}
           {sim.level.switching && <WorkPanel sim={sim} fleet={fleet} configure={configure} />}
           {sim.hasRubble && <DigPanel sim={sim} fleet={fleet} configure={configure} />}
           <Inspector sim={sim} selectedId={g.selectedId} />

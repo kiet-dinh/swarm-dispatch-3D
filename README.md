@@ -19,6 +19,9 @@ A fleet of scouts and haulers works a fogged grid to bring ore back to base befo
 - **How the colony grows,** on Boom and Bust: ore home goes into a store that pays for new agents and feeds every agent, and agents wear out. Set the most agents the colony may have, what a birth costs, upkeep, working life, and how fast the deposits grow back and seep back. It is the only thing to set on that mission. See [docs/growth.md](docs/growth.md).
 - **How the colony evolves,** on Evolution: how often a newborn differs from its parent, and when the ore near base starts to run short. See [docs/evolution.md](docs/evolution.md).
 - **How readily colonies take alarm,** on Co-evolution: how much hurt stirs a colony into breeding guards, how fast the alarm fades, the most guards it may have, and the mutation rate. The rival follows the same settings. See [docs/coevolution.md](docs/coevolution.md).
+- **At a fork in the trail,** wherever there are trails: a hauler usually takes the stronger-smelling branch, picking at random with twice the scent twice as likely, as ants are usually modelled (the default); or always takes the strongest.
+- **Trust and the forgers,** on Lure: how long a hauler ignores every trail after one led it to nothing, and how many of the rival's agents are forgers rather than haulers (a setting of the world). With trail choice they are the only settings on that mission. See [docs/lure.md](docs/lure.md).
+- **Coats,** on Hidden in Plain Sight: the share of your haulers in dark coats, the rest pale. A guard cannot see a hauler that matches the ground under it, unless it has just caught one of that coat. See [docs/camouflage.md](docs/camouflage.md).
 - **Diggers, the drop rule, worn paths and cave-ins,** on Shifting Ground: diggers (slow, see 4 cells, carry 4 units) work the biggest pile in sight and take from its thinnest cell. The drop rule sets where a load goes. **Clear out** (the default) takes only rubble where the rock closes in and carries it to open ground, such as the spoil chambers off the canyon, where spoil heaps may pile high. The older rules drop a load a few cells away, never onto or next to a pile bigger than the pile limit: heaped on the biggest pile nearby, spread where rubble is thinnest, or carried off until the rubble around thins out. Diggers can also keep off ground haulers have worn into a path. You also set how often the canyon caves in.
 
 Every run ends with a **run report**: a short account of what happened (when each find was spotted, how long news of it took to reach a hauler, where the haulers' time went); **what the mission teaches**, with its claim tested on your run against the other side of the claim on the same map and dice, and on new dice, and an honest verdict when the run went the other way (see [docs/lessons.md](docs/lessons.md)); ore home over time with the key moments marked, a table of every deposit, and **Same map, one change**, which replays the run from your opening rules with one rule changed at a time. Each replay uses the same map and dice as your run, plus four more runs with new dice to show whether a result was luck. Changing rules before you press Start rebuilds the run from its seed, so the replay of your own rules matches what you watched.
@@ -69,6 +72,8 @@ Each rating comes with a note on what puts the mission there.
 | Boom and Bust | 4 | Limits to growth, a 25-minute experiment: a colony that lives on its own harvest. Ore home pays for new agents and feeds them; deposits grow back, slowly once stripped bare. A colony that grows as fast as its store allows booms, strips the deposits, crashes, and booms again; one held to the size its ore can feed settles, and brings home more. Run it at 64×, or at Max to skip ahead. See [docs/growth.md](docs/growth.md) |
 | Evolution | 4 | Natural selection, a 25-minute experiment: haulers come in four types, from light and quick to heavy and slow, and each newborn takes after a hauler whose ore came home lately. The colony turns heavy while ore near base is plentiful, and light once it runs short. Nobody chooses it. See [docs/evolution.md](docs/evolution.md) |
 | Co-evolution | 5 | Arms races, a 25-minute experiment: two colonies alike in every way share three lanes of rich ore, and each breeds guards when its haulers come home hurt. Each colony's guards are the pressure on the other, so the two guard counts rise and fall together. See [docs/coevolution.md](docs/coevolution.md) |
+| Lure | 4 | Aggressive mimicry, an experiment: two colonies alike but for one thing share Contested Ground's field, and some of the rival's agents are forgers that lay your own scent out to nothing. Your haulers cannot tell a false trail from a real one. On the map a false trail has a red stripe and a forger is a red hook. Each minute your haulers spend led astray is ore the rival can take from a shared, scarce field, so 3 forgers of 16 cost you the larger share; doubt after a dead end wins it back. See [docs/lure.md](docs/lure.md) |
+| Hidden in Plain Sight | 4 | Camouflage, an experiment: a hostile rival's guards hold the field, on dark ground and pale sand. A guard cannot see a hauler whose coat matches the ground, but hunts the coat it last caught, so a colony of one coat is easy prey and a mix keeps the guards guessing. See [docs/camouflage.md](docs/camouflage.md) |
 | Two Fleets | 5 | Competing approaches, a preview: two fleets on a mirror-image field, each with rules you set (the A and B tabs above the settings). Each shares news only with its own agents; no quota, each fleet's share of the ore, and the run ends once the field is mined out. See [docs/competing-fleets-plan.md](docs/competing-fleets-plan.md) |
 
 The run report shows how the run moved over time, not just its totals:
@@ -104,6 +109,8 @@ npx vitest run --config studies/vitest.config.ts studies/growth.study.ts  # a co
 npx vitest run --config studies/vitest.config.ts studies/evolution.study.ts  # Evolution: how the colony's make-up turns, across seeds
 npx vitest run --config studies/vitest.config.ts studies/coevolution.study.ts  # Co-evolution: whether the two guard counts race, against a control
 npx vitest run --config studies/vitest.config.ts studies/boom.study.ts  # Boom and Bust: each growth setting's shape and ore, and the lesson check over 40 seeds
+npx vitest run --config studies/vitest.config.ts studies/lure.study.ts  # Lure: the rival's number of forgers against doubt, share of the field over 40 seeds (PICK=always: haulers always take the strongest branch)
+npx vitest run --config studies/vitest.config.ts studies/camouflage.study.ts  # Hidden in Plain Sight: the share of dark coats, with and without search images, over 40 seeds
 npm run study:switching  # All Hands: threshold, spread, gap and radio across seeds (GRID=spread,gap,threshold,radio,both,fair)
 ```
 
@@ -118,7 +125,7 @@ npm run ship -- --no-merge    # open the PR but leave the merge to you
 npm run ship -- --skip-checks # skip the local test and build
 ```
 
-CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs every test and `npm run build` on every pull request and every push to main. The slow lesson checks (`*.slow.test.ts`) each get a job of their own, and the `build` check passes only when all the jobs do. When a pull request carries the `automerge` label and `build` passes, CI squash-merges it and deletes the branch. To stop a merge, remove the label before CI finishes. Pull requests from forks never merge this way: the maintainer reviews and merges them by hand.
+CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs every test and `npm run build` on every pull request and every push to main. The slow lesson checks (`*.slow.test.ts`) each get a job of their own, and the `build` check passes only when all the jobs do. When a pull request carries the `automerge` label and `build` passes, CI squash-merges it and deletes the branch. To stop a merge, remove the label before CI finishes. Adding the label by hand starts no run of its own: CI checks for it when its tests finish, so to merge a PR whose run has already finished, push a commit, rerun its latest CI run, or use `npm run ship`. Pull requests from forks never merge this way: the maintainer reviews and merges them by hand.
 
 The game is published at <https://flurginmaster.github.io/swarm-dispatch/> by [.github/workflows/pages.yml](.github/workflows/pages.yml), which builds and deploys `main` after every merge.
 
@@ -161,6 +168,16 @@ scripts/ship.mjs  push, open a PR and label it for CI to merge
 **Rendering.** `useGame` steps the sim on animation frames through `runFrame` (`src/game/frame.ts`): at the chosen speed, or at Max for as long as an 8 ms budget allows, never more than that budget a frame. It re-renders the panels a few times a second. At Max the map redraws about ten times a second, or at once when the player pans, zooms or picks an agent. `MapCanvas` draws through `drawMap`, which caches the terrain layer and redraws it only when `s.terrainV` changes. The 3D views are one lazy-loaded Three.js scene (`src/render3d/map3d.ts`), which reads the sim through its own mirror and never writes to it. **3D** keeps to simple shapes; **3D+** adds mechs, lit terrain, particles and glow on the same renderer, all generated at runtime and for show only. Unseen ground stays hidden in both. The reasons behind the design are in `docs/adr/`.
 
 The tests assert each mission's lesson over many seeds (for example, Stubborn deadlocks in The Gap and Priority wins), so a change that breaks what a mission teaches fails `npm test`. Balance claims are checked over many seeds and on the mission's own seed (`levelSeed`), never on one run.
+
+## References
+
+Each mission's run report lists the research behind its idea, with links (see [docs/lessons.md](docs/lessons.md#the-research-behind-each-lesson)). For the field as a whole:
+
+- Bonabeau, Dorigo & Theraulaz (1999). [Swarm Intelligence: From Natural to Artificial Systems](https://doi.org/10.1093/oso/9780195131581.001.0001). Oxford University Press.
+- Camazine, Deneubourg, Franks, Sneyd, Theraulaz & Bonabeau (2001). [Self-Organization in Biological Systems](https://doi.org/10.2307/j.ctvzxx9tx). Princeton University Press.
+- Seeley (1995). [The Wisdom of the Hive](https://doi.org/10.4159/9780674043404). Harvard University Press.
+- Theraulaz & Bonabeau (1999). [A brief history of stigmergy](https://doi.org/10.1162/106454699568700). *Artificial Life* 5: 97–116.
+- Reynolds (1987). [Flocks, herds and schools: a distributed behavioral model](https://doi.org/10.1145/37402.37406). *Computer Graphics* 21(4): 25–34.
 
 ## Stack
 

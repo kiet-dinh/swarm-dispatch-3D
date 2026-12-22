@@ -12,12 +12,16 @@ const PALETTE: AgentPalette = {
   beacon: '#a8dadc',
   digger: '#e9c46a',
   guard: '#8ac926',
+  forger: '#2fd6b8',
   ore: '#ffbe0b',
   rubble: '#5e4c3c',
+  trail: '#2fd6b8',
   danger: '#e63946',
   lead: '#90be6d',
   fleetB: '#b5179e',
   types: ['#4895ef', '#4cc9f0', '#f4a261', '#f77f00'],
+  coatPale: '#ede0c8',
+  coatDark: '#3d3733',
 };
 
 function simOf(id: string): Sim {
@@ -30,7 +34,8 @@ function projected(patch: Partial<ProjectedAgent> = {}): AgentFrameSnapshot {
   return {
     agents: [{
       id: 1, role: 'scout', fleet: 0, opponent: false, wx: 0, wz: 0, yaw: 0, radiusScale: 0.34, color: '#fff',
-      carryingOre: false, carryingRubble: false, plantedBeacon: false, fleetRing: false, blockedRing: false,
+      rigColor: null, carryingOre: false, carryingRubble: false, plantedBeacon: false, forging: false, misled: false,
+      coat: null, hidden: false, coverBlown: false, fleetRing: false, blockedRing: false,
       state: 'explore', blocked: 0, hurt: 0, worker: false, ...patch,
     }],
     count: 1,

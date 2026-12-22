@@ -31,11 +31,15 @@ export interface TerrainPalette {
   fog: string;
   rock: string;
   rubble: string;
+  sand?: string;
+  shade?: string;
 }
 
 /** Packed 3D instance positions/scales for terrain geometry. */
 export interface TerrainSnapshot {
   changed: boolean;
+  /** True when the map has two-tone camouflage ground (`Sim.shade`). */
+  hasShade: boolean;
   /** Packed [x, z, ...] pairs for unseen fog tiles. */
   fogCoords: Float32Array;
   fogCount: number;
@@ -76,6 +80,30 @@ export function worldToCell(wx: number, wz: number, grid: GridSize): { x: number
 }
 
 /**
+ * Fill a `grid.size * 4` RGBA buffer for the Camouflage two-tone ground `DataTexture` (`flipY = true`).
+ * Unseen cells stay neutral `fogRgb` so fogged terrain never leaks shade even before fog tiles cover it.
+ */
+export function fillShadeRgba(
+  s: Sim,
+  seen: Uint8Array,
+  sandRgb: readonly [number, number, number],
+  shadeRgb: readonly [number, number, number],
+  fogRgb: readonly [number, number, number],
+  out: Uint8Array,
+): void {
+  const shade = s.shade;
+  const size = s.grid.size;
+  for (let i = 0; i < size; i++) {
+    const c = !seen[i] ? fogRgb : shade && shade[i] ? shadeRgb : sandRgb;
+    const o = i * 4;
+    out[o] = c[0];
+    out[o + 1] = c[1];
+    out[o + 2] = c[2];
+    out[o + 3] = 255;
+  }
+}
+
+/**
  * Pure-TS terrain/Visibility cache for the 3D diorama.
  * Rebuilds packed instance buffers only when Sim identity, View Fleet Visibility, Terrain Version, or palette changes.
  * Unseen cells (!seen[i]) emit fog tiles only and zero rock or Rubble instances.
@@ -107,11 +135,13 @@ export class TerrainCache3D {
     const vf = viewFleet != null && viewFleet >= 0 && viewFleet < s.fleets.length ? viewFleet : null;
     const seen = vf == null ? s.shown : s.fleets[vf].seen;
     const seenKey = vf == null ? `all:${s.shownCount}` : `${vf}:${s.fleets[vf].seenCount}`;
-    const key = `${seenKey}:${s.terrainV}:${palette.fog}:${palette.rock}:${palette.ground}:${palette.rubble}`;
+    const hasShade = Boolean(s.shade);
+    const key = `${seenKey}:${s.terrainV}:${hasShade ? 1 : 0}:${palette.fog}:${palette.rock}:${palette.ground}:${palette.rubble}:${palette.sand ?? ''}:${palette.shade ?? ''}`;
 
     if (s === this.sim && key === this.key) {
       return {
         changed: false,
+        hasShade,
         fogCoords: this.fogCoords,
         fogCount: this.fogCount,
         rockCoords: this.rockCoords,
@@ -183,6 +213,7 @@ export class TerrainCache3D {
 
     return {
       changed: true,
+      hasShade,
       fogCoords: this.fogCoords,
       fogCount: this.fogCount,
       rockCoords: this.rockCoords,

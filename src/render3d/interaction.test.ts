@@ -25,12 +25,16 @@ const PALETTE: AgentPalette = {
   beacon: '#009e73',
   digger: '#cc79a7',
   guard: '#0072b2',
+  forger: '#2fd6b8',
   ore: '#f0e442',
   rubble: '#8b7355',
+  trail: '#2fd6b8',
   danger: '#d55e00',
   lead: '#f4a261',
   fleetB: '#9b7ede',
   types: ['#f1c40f', '#e67e22', '#e74c3c', '#9b59b6'],
+  coatPale: '#ede0c8',
+  coatDark: '#3d3733',
 };
 
 function makeStandardSim() {

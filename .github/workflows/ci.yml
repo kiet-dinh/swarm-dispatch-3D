@@ -3,8 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+  # Not on `labeled`: npm run ship adds the automerge label a moment after opening the PR, and a second run on the same
+  # commit would cancel the first, whose `build` then records a failure on that commit. The automerge job reads the
+  # labels when tests finish, so the run started by opening or pushing sees the label anyway.
   pull_request:
-    types: [opened, synchronize, reopened, labeled, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -92,8 +95,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        # Read the labels now, not from the event: pushing and labelling each start a run, the newer one cancels the
-        # older, and the survivor may have started before the label was added.
+        # Read the labels now, not from the event: the run starts when the PR is opened or pushed to, and the label is
+        # usually added after that. Labelling alone starts no run: push, or rerun the latest one.
         run: |
           if ! gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json labels --jq '.labels[].name' | grep -qx automerge; then
             echo "Not labelled automerge: leaving it for a manual merge."

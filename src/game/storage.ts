@@ -47,8 +47,14 @@ function saveRevisions() {
   save(REVISION_KEY, Object.fromEntries(LEVELS.map((l) => [l.id, l.revision ?? 0])));
 }
 
+/** Drops a saved trail choice from before it was renamed ('strongest' or 'weighted'), so the mission's default stands. */
+function knownTrailPick(all: Record<string, Partial<Settings>>) {
+  for (const v of Object.values(all)) if (v && v.trailPick !== undefined && v.trailPick !== 'likely' && v.trailPick !== 'always') delete v.trailPick;
+  return all;
+}
+
 /** The rules last used on each mission, so they survive Try again, mission switches and reloads. */
-export const loadSettings = () => current(load<Record<string, Partial<Settings>>>(SETTINGS_KEY, {}));
+export const loadSettings = () => current(knownTrailPick(load<Record<string, Partial<Settings>>>(SETTINGS_KEY, {})));
 export const saveSettings = (all: Record<string, Partial<Settings>>) => {
   save(SETTINGS_KEY, all);
   saveRevisions();

@@ -48,13 +48,18 @@ if (!args.has('--skip-checks')) {
   }
 }
 
+const head = run('git', ['rev-parse', 'HEAD']);
+// What the branch held on GitHub before this push: if it was already HEAD, the push starts no CI run.
+const before = (tryRun('git', ['ls-remote', 'origin', `refs/heads/${branch}`]) ?? '').split('\t')[0];
+
 step(`push ${branch}`);
 const push = spawnSync('git', ['push', '-u', 'origin', branch], { stdio: 'inherit' });
 if (push.status !== 0) fail('push failed.');
 
 let pr = tryRun('gh', ['pr', 'view', branch, '--json', 'number,url,state', '--jq', '[.number,.url,.state]|@tsv']);
 let [number, url, state] = pr ? pr.split('\t') : [];
-if (!pr || state !== 'OPEN') {
+const opened = !pr || state !== 'OPEN';
+if (opened) {
   step('open a pull request');
   const title = run('git', ['log', '-1', '--format=%s']);
   const commits = run('git', ['log', '--reverse', '--format=- %s', `origin/${base}..HEAD`]);
@@ -70,9 +75,27 @@ CI runs \`npm test\` and \`npm run build\`.${merge ? ' The `automerge` label mak
 }
 
 if (merge) {
-  // Make sure the label exists, then add it. Adding it triggers CI, which merges on success.
+  // Make sure the label exists, then add it. Adding it starts no CI run (ci.yml leaves out `labeled`, so that
+  // opening and labelling do not start two runs on one commit): the run started by opening or pushing reads the
+  // labels when its tests finish, and merges on success.
   tryRun('gh', ['label', 'create', LABEL, '--color', '0E8A16', '--description', 'CI merges this PR once tests and build pass']);
   run('gh', ['pr', 'edit', number, '--add-label', LABEL]);
+  if (!opened && before === head) {
+    // Nothing new was pushed, so no run started. One still going will see the label; a finished one is rerun so it does.
+    const last = tryRun('gh', ['run', 'list', '--workflow', 'CI', '--branch', branch, '--commit', head, '--event', 'pull_request', '--limit', '1', '--json', 'databaseId,status,conclusion', '--jq', '.[0] | [.databaseId,.status,.conclusion] | @tsv']);
+    const [id, status, conclusion] = (last ?? '').split('\t');
+    if (!id) {
+      console.log(`\nship: no CI run found for ${head.slice(0, 7)}. Push a commit, or rerun CI from the PR, to merge.`);
+    } else if (status === 'completed') {
+      step(`rerun CI run ${id} (${conclusion}), so it sees the label`);
+      // After a pass only the merge job need run again; otherwise the failed and cancelled jobs, and what follows them.
+      const automergeJob = conclusion === 'success'
+        ? tryRun('gh', ['run', 'view', id, '--json', 'jobs', '--jq', '.jobs[] | select(.name == "automerge") | .databaseId'])
+        : null;
+      const rerun = automergeJob ? ['run', 'rerun', '--job', automergeJob] : ['run', 'rerun', id, '--failed'];
+      if (tryRun('gh', rerun) === null) fail(`could not rerun CI run ${id}. Rerun it from the PR to merge.`);
+    }
+  }
 }
 
 console.log(`\nship: ${url}`);
@@ -83,8 +106,8 @@ console.log(merge
 if (args.has('--watch')) {
   step('wait for CI');
   const pause = (ms) => spawnSync(process.execPath, ['-e', `setTimeout(()=>{}, ${ms})`]);
-  // Pushing and labelling each start a CI run, and the newer cancels the older, so watch the newest run on the
-  // branch and look again when it ends, in case a newer one started meanwhile. Cancelled runs are not failures.
+  // Watch the newest run on the branch and look again when it ends, in case a newer one started meanwhile (a push
+  // during the run cancels it). Cancelled runs are not failures.
   const latest = () => tryRun('gh', ['run', 'list', '--workflow', 'CI', '--branch', branch, '--limit', '1', '--json', 'databaseId,status,conclusion', '--jq', '.[0] | [.databaseId,.status,.conclusion] | @tsv']);
   let result = null;
   for (let tries = 0; tries < 20 && !result; tries++) {

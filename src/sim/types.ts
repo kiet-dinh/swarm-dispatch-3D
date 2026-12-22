@@ -1,6 +1,6 @@
 import type { Grid, MapSize } from './grid';
 
-export type Role = 'scout' | 'hauler' | 'beacon' | 'digger' | 'guard';
+export type Role = 'scout' | 'hauler' | 'beacon' | 'digger' | 'guard' | 'forger';
 export type Comm = 'silent' | 'trails' | 'radio';
 /**
  * The link to the board in Common Picture: none, only when an agent is at base, or live while it is
@@ -34,6 +34,8 @@ export type LogKind = 's' | 'h' | 'w' | 'g' | 'b' | 'd' | 'r';
 /** How many of each non-filler agent type to field. The filler type (haulers) takes the rest of the budget. */
 export type Crew = Partial<Record<Role, number>>;
 
+export type TrailPick = 'likely' | 'always';
+
 export interface Config {
   comm: Comm;
   crew: Crew;
@@ -44,6 +46,12 @@ export interface Config {
   memory: number;
   /** Per-tick multiplier applied to scent, derived from memory. */
   decay: number;
+  /**
+   * How a hauler on trails picks its next step among the scented cells leading away from base, at a fork: usually the
+   * stronger ('likely', the default when unset), at random with each cell's chance in proportion to its scent, as ant
+   * trail-following is usually modelled; or always the strongest ('always').
+   */
+  trailPick?: TrailPick;
   /**
    * How far a radio carries, in cells: an agent hears a message only within the sender's range. This is the
    * range of haulers and every other agent, unless the mission gives scouts or beacons radios of their own.
@@ -98,6 +106,56 @@ export interface Config {
    * the more alarm its haulers have brought home. Every fleet on the mission breeds by it. Unset elsewhere.
    */
   breed?: Breed;
+  /**
+   * Missions with forgers (Lure): seconds a hauler ignores every trail after one led it to nothing. 0 or unset:
+   * it trusts the next trail at once. Its own memory of being misled; nothing tells it the trail was forged.
+   */
+  doubt?: number;
+  /**
+   * Missions with forgers: how many forgers the rival fields. A setting of the world, kept with the player's own as
+   * `rival` is; it sets the rival fleet's crew, and no agent of the player's reads it.
+   */
+  forgers?: number;
+  /**
+   * Missions with camouflage (`Level.camo`): the share of your haulers with a dark coat, 0 to 1; the rest are pale.
+   * How your colony is built, set by the player. A coat informs nobody: it only decides what a guard can see.
+   */
+  dark?: number;
+}
+
+/**
+ * A rival's forgers (Lure, docs/lure.md): agents that lay another fleet's scent, so that its haulers, which cannot
+ * tell it from their own, follow a false trail out to nothing. Aggressive mimicry, as Photuris fireflies answer
+ * another species' flash code. A forger knows the other fleet's base before the run (stated in the mission's
+ * brief) and smells that fleet's scent within its own sight; it knows nothing else of that fleet.
+ */
+/**
+ * Camouflage: how well a guard sees a hauler against the ground. A hauler whose coat matches the ground under it is
+ * seen only from `near` cells (0: not at all); one that stands out, from the guard's full sight. A guard that has just caught a hauler
+ * (pushed it or knocked its load loose) holds a search image of its coat for `image` seconds, and sees that coat from
+ * its full sight on any ground: its own memory of its own catch.
+ */
+export interface Camo {
+  near: number;
+  image: number;
+}
+
+export interface Lure {
+  /** Scent a forger lays per cell of a false trail: more than a scout's 2.5, so the false branch wins at a fork. */
+  lay: number;
+  /** Cells in one false trail, fewest and most. */
+  length: [number, number];
+  /** How far from the other fleet's base, in cells, a forger looks for a trail to branch off. */
+  near: number;
+  /** Scent at a cell strong enough for a forger to branch off there. */
+  smell: number;
+  /** Seconds a forger waits after laying one false trail before it looks for the next. */
+  rest: number;
+  /**
+   * The most forged scent a cell holds. Real scent stops at 8; a forger may lay more, louder than any real trail (a
+   * supernormal stimulus, as many mimics exaggerate the signal they copy), so the false branch is likelier at a fork.
+   */
+  cap: number;
 }
 
 /**
@@ -471,6 +529,20 @@ export interface Agent {
   /** Missions where the colony grows: the tick it was born (0 for the starting crew), and the tick it dies of age (Infinity if never). */
   born: number;
   dies: number;
+  /** Missions with forgers: the tick until which a misled hauler ignores trails (Config.doubt), or -1. */
+  doubtUntil: number;
+  /**
+   * Missions with forgers, for the record only (no decision reads it): the hauler's last step on a trail was on
+   * forged scent, and it has not found ore or a real trail since. Kept past the dead end, so the report can count the
+   * time a lure costs until the hauler is back at work.
+   */
+  fooled: boolean;
+  /** Forgers: the fleet it forges for, false-trail cells still to lay (0 when not laying one), and the cell it last branched off. */
+  forge: { victim: number; left: number; fork: number } | null;
+  /** Camouflage: a hauler's coat, 1 dark or 0 pale, or null where there are no coats. Set with the fleet (`Config.dark`). */
+  coat: 0 | 1 | null;
+  /** Guards where there is camouflage: the coat it last caught, which it sees from full sight until `until` (a tick). */
+  image: { coat: 0 | 1; until: number } | null;
 }
 
 /**
@@ -509,6 +581,11 @@ export interface Fleet {
   delivered: number;
   /** Its scent: laid and read only by its own agents. */
   ph: Float32Array;
+  /**
+   * Missions with forgers (Lure): scent in this fleet's flavour that another fleet's forgers laid. Its haulers read
+   * it added to its own, and cannot tell the two apart; it is kept apart only so the map can draw the forgery. null elsewhere.
+   */
+  forged: Float32Array | null;
   /** Its radio rings, for drawing. */
   pings: Ping[];
   /** Its board, on missions that offer one. */
@@ -596,6 +673,8 @@ export interface MapBuilder {
   buried(x: number, y: number, r: number, amt: number, units: number): void;
   /** Fill a box with rubble, `units` per cell. */
   rubble(x0: number, y0: number, x1: number, y1: number, units: number): void;
+  /** Dark ground in a disc (camouflage missions); the rest stays pale. */
+  shade(cx: number, cy: number, r: number): void;
   nearDep(x: number, y: number, d: number): boolean;
   reach(): Int16Array;
 }
@@ -727,6 +806,10 @@ export interface Level {
   rivalOnly?: boolean;
   /** The player sets only the colony's growth (`GrowthPanel`): the fleet, news and right-of-way controls are hidden, and fixed. */
   growthOnly?: boolean;
+  /** Forgers in the rival fleet (Lure): how they lay false trails. The player sets only `doubt`. */
+  lure?: Lure;
+  /** Camouflage (Hidden in Plain Sight): the ground has two shades, and your haulers dark or pale coats. */
+  camo?: Camo;
   /**
    * The colony grows and dies (docs/growth.md): ore home pays for new agents, every agent eats from the
    * store, and agents die of age and of hunger. The rules are each fleet's `Config.growth`. The budget is
@@ -828,6 +911,39 @@ export interface Trace {
   /** All Hands (`Level.groundOre`): ore workers set down to dig, and ore picked back up off the ground, in units. */
   setDown: number;
   pickedUp: number;
+  /**
+   * Missions with forgers (Lure), the player's fleet's haulers, for the record only (no agent reads them): hauler-ticks
+   * spent following false trails, false trails followed to their end, and trails of any kind followed to nothing.
+   */
+  lureTicks: number;
+  /**
+   * Camouflage, for the record only (no agent reads it): your haulers a guard caught (pushed or knocked), by whether
+   * their coat matched the ground under them, so far, and sampled over the run; and by coat (dark, pale). A catch is
+   * one encounter, not one tick of it: `lastCatch` holds, by guard id, the hauler it last touched and the tick.
+   */
+  caught: { hidden: number; shown: number; dark: number; pale: number };
+  caughtHidden: number[];
+  caughtShown: number[];
+  lastCatch: Record<number, { prey: number; t: number }>;
+  /**
+   * Camouflage, for the record only (no agent reads it): times one of your haulers came within a rival guard's sight
+   * and the guard missed it, its coat matching the ground, so far, and sampled over the run. One per encounter: an
+   * encounter that begins unseen counts once. `lastSight` holds, by `guard:hauler`, the tick that guard last had the
+   * hauler within its sight.
+   */
+  evaded: number;
+  evadedSeries: number[];
+  lastSight: Record<string, number>;
+  /**
+   * Camouflage, for the record only: each rival guard's search image, sampled over the run: the coat it was hunting
+   * (1 dark, 0 pale), or null when it was hunting none. One entry per guard, in the order of `Agent.n`.
+   */
+  hunts: { n: number; coats: (0 | 1 | null)[] }[];
+  misled: number;
+  deadEnds: number;
+  /** Missions with forgers, sampled with `delivered`: the player's haulers on a false trail, and hauler-seconds spent on false trails so far. */
+  onLure: number[];
+  lost: number[];
   /** Missions where the colony grows, the player's fleet's stocks and flows, sampled with `delivered`. Empty elsewhere. */
   growth: GrowthSample[];
 }
@@ -882,6 +998,8 @@ export interface Sim {
   rock: Uint8Array;
   /** The map has rubble. */
   hasRubble: boolean;
+  /** Camouflage: each cell's ground, 1 dark or 0 pale; null where the ground is all one. */
+  shade: Uint8Array | null;
   /** Rubble units in each cell (0 = none), and what each cell started with. Rock is 2 while rubble is there. */
   rubble: Uint16Array;
   rubble0: Uint16Array;

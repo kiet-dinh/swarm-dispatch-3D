@@ -170,6 +170,43 @@ function buildGuard(): MechGeometrySet {
   return { chassis: mergeParts(chassis), rig: mergeParts(rig), pivot: { x: 0.24, y: 0.42, z: 0 } };
 }
 
+function buildForger(): MechGeometrySet {
+  // Sleek, low-slung saboteur chassis on crouched fast bipedal legs, with a slanted nose visor.
+  const chassis: BufferGeometry[] = [];
+  box(chassis, [0.54, 0.18, 0.34], [0.02, 0.34, 0]);
+  box(chassis, [0.28, 0.12, 0.24], [0.24, 0.31, 0]);
+  box(chassis, [0.3, 0.12, 0.24], [-0.04, 0.22, 0], 'joint');
+  for (const z of [-0.19, 0.19]) {
+    box(chassis, [0.26, 0.1, 0.11], [0.06, 0.06, z], 'joint');
+    box(chassis, [0.09, 0.2, 0.09], [-0.02, 0.17, z], 'joint');
+  }
+  box(chassis, [0.03, 0.06, 0.2], [0.39, 0.33, 0], 'glow');
+
+  // Dorsal scent-canister pack feeding an arching fish-hook sprayer arm with a glowing barb nozzle.
+  const rig: BufferGeometry[] = [];
+  for (const z of [-0.11, 0.11]) {
+    const canister = new CylinderGeometry(0.065, 0.065, 0.26, 8);
+    canister.rotateZ(Math.PI / 2);
+    canister.translate(-0.1, 0.06, z);
+    part(rig, canister);
+  }
+  // Hook shank rising from the canister pack, bending forward, then curving down into a barbed nozzle.
+  const shank = new CylinderGeometry(0.032, 0.042, 0.3, 6);
+  shank.translate(-0.12, 0.2, 0);
+  part(rig, shank, 'joint');
+  const bend = new BoxGeometry(0.32, 0.075, 0.085);
+  bend.translate(0.02, 0.34, 0);
+  part(rig, bend);
+  const hookTip = new BoxGeometry(0.075, 0.16, 0.085);
+  hookTip.translate(0.16, 0.26, 0);
+  part(rig, hookTip);
+  const barb = new ConeGeometry(0.06, 0.15, 6);
+  barb.rotateZ(Math.PI * 0.72);
+  barb.translate(0.11, 0.18, 0);
+  part(rig, barb, 'glow');
+  return { chassis: mergeParts(chassis), rig: mergeParts(rig), pivot: { x: -0.02, y: 0.43, z: 0 } };
+}
+
 export function createMechGeometries(): MechGeometryLibrary {
   return {
     scout: buildScout(),
@@ -177,6 +214,7 @@ export function createMechGeometries(): MechGeometryLibrary {
     digger: buildDigger(),
     beacon: buildBeacon(),
     guard: buildGuard(),
+    forger: buildForger(),
   };
 }
 
