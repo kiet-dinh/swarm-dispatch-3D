@@ -11,7 +11,6 @@ import {
   camera3dTo2d,
   cellToWorld,
   clampCamera3d,
-  fillShadeRgba,
   fitCamera3d,
   shouldPreserveCameraOnSimChange,
   worldToCell,
@@ -22,6 +21,8 @@ const PALETTE = {
   fog: '#070c0f',
   rock: '#2b3d47',
   rubble: '#5e4c3c',
+  sand: '#5a5140',
+  shade: '#070d10',
 };
 
 describe('3D coordinate mapping', () => {
@@ -292,39 +293,28 @@ describe('resource disposal tracking and read-only Sim invariant', () => {
     expect(sim.agents.map((a) => ({ id: a.id, x: a.x, y: a.y, rx: a.rx, ry: a.ry }))).toEqual(beforeAgents);
   });
 
-  it('tracks Camouflage shade ground in TerrainCache3D and gates fillShadeRgba by Visibility', () => {
+  it('paints Camouflage ground one pixel per cell, showing no shade on unseen cells', () => {
     const idx = LEVELS.findIndex((l) => l.id === 'hidden-in-plain-sight');
-    expect(idx).toBeGreaterThanOrEqual(0);
     const sim = createSim(LEVELS[idx], withDefaults(LEVELS[idx]), levelSeed(idx));
-    expect(sim.shade).not.toBeNull();
+    const [pale, dark, unseen] = [0, 1, 2];
+    sim.shade!.set([0, 1, 1]);
+    sim.shown.set([1, 1, 0]);
 
     const cache = new TerrainCache3D();
-    const camoPalette = { ...PALETTE, sand: '#d6c6a5', shade: '#4c4640' };
-    const snap1 = cache.update(sim, camoPalette, null);
-    expect(snap1.changed).toBe(true);
-    expect(snap1.hasShade).toBe(true);
+    const palette = { ...PALETTE, sand: '#d6c6a5', shade: '#4c4640', fog: '#0a0e12' };
+    const { groundRgba } = cache.update(sim, palette, null);
+    const pixel = (cell: number) => [...groundRgba!.slice(cell * 4, cell * 4 + 4)];
+    expect(groundRgba).toHaveLength(sim.grid.size * 4);
+    expect(pixel(pale)).toEqual([0xd6, 0xc6, 0xa5, 255]);
+    expect(pixel(dark)).toEqual([0x4c, 0x46, 0x40, 255]);
+    expect(pixel(unseen)).toEqual([0x0a, 0x0e, 0x12, 255]);
 
-    // Changing sand/shade palette invalidates the cache.
-    const snap2 = cache.update(sim, { ...camoPalette, shade: '#33302c' }, null);
-    expect(snap2.changed).toBe(true);
+    expect(cache.update(sim, palette, null).changed).toBe(false);
+    const repainted = cache.update(sim, { ...palette, shade: '#33302c' }, null);
+    expect(repainted.changed).toBe(true);
+    expect([...repainted.groundRgba!.slice(dark * 4, dark * 4 + 3)]).toEqual([0x33, 0x30, 0x2c]);
 
-    const rgba = new Uint8Array(sim.grid.size * 4);
-    const sand: [number, number, number] = [214, 198, 165];
-    const shade: [number, number, number] = [76, 70, 64];
-    const fog: [number, number, number] = [10, 14, 18];
-    fillShadeRgba(sim, sim.shown, sand, shade, fog, rgba);
-
-    const seenPale = sim.shade!.findIndex((v, i) => v === 0 && sim.shown[i] === 1);
-    const seenDark = sim.shade!.findIndex((v, i) => v === 1 && sim.shown[i] === 1);
-    const unseen = sim.shown.findIndex((v) => v === 0);
-    if (seenPale >= 0) {
-      expect([rgba[seenPale * 4], rgba[seenPale * 4 + 1], rgba[seenPale * 4 + 2]]).toEqual(sand);
-    }
-    if (seenDark >= 0) {
-      expect([rgba[seenDark * 4], rgba[seenDark * 4 + 1], rgba[seenDark * 4 + 2]]).toEqual(shade);
-    }
-    if (unseen >= 0) {
-      expect([rgba[unseen * 4], rgba[unseen * 4 + 1], rgba[unseen * 4 + 2]]).toEqual(fog);
-    }
+    const plain = createSim(LEVELS[0], withDefaults(LEVELS[0]), levelSeed(0));
+    expect(cache.update(plain, palette, null).groundRgba).toBeNull();
   });
 });

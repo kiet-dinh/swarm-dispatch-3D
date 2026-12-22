@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { LEVELS, createSim, levelSeed, step, withDefaults } from '../sim';
+import { LEVELS, TPS, createSim, levelSeed, step, withDefaults } from '../sim';
 import type { Sim } from '../sim';
 import type { Speed } from '../game/frame';
 import { cellToWorld } from './sceneController';
@@ -20,8 +20,6 @@ const PALETTE: AgentPalette = {
   lead: '#90be6d',
   fleetB: '#b5179e',
   types: ['#4895ef', '#4cc9f0', '#f4a261', '#f77f00'],
-  coatPale: '#ede0c8',
-  coatDark: '#3d3733',
 };
 
 function stepUntilAgentMoves(
@@ -368,6 +366,132 @@ describe('AgentMirror3D Read-Only Mirror', () => {
     expect(projected.worker).toBe(true);
     expect(projected).not.toBe(agent);
   });
+
+  it('projects Lure forgers with victim trail rigColor and misled player haulers', () => {
+    const idx = LEVELS.findIndex((l) => l.id === 'lure');
+    expect(idx).toBeGreaterThanOrEqual(0);
+    const sim = createSim(LEVELS[idx], withDefaults(LEVELS[idx]), levelSeed(idx));
+    const forger = sim.agents.find((a) => a.role === 'forger');
+    expect(forger).toBeDefined();
+    // Reveal the forger's cell so it is visible in the player's view.
+    sim.shown[sim.grid.idx(forger!.x, forger!.y)] = 1;
+    forger!.forge = { victim: 0, left: 4, fork: 0 };
+
+    const hauler = sim.agents.find((a) => a.fleet === 0 && a.role === 'hauler')!;
+    hauler.fooled = true;
+    hauler.state = 'seek';
+
+    const mirror = new AgentMirror3D();
+    const snap = mirror.update(sim, PALETTE, { dtMs: 16, speed: 1, running: true, viewFleet: null });
+    const projected = snap.agents.slice(0, snap.count);
+
+    const pForger = projected.find((p) => p.id === forger!.id);
+    expect(pForger).toBeDefined();
+    expect(pForger!.color).toBe(PALETTE.danger);
+    expect(pForger!.rigColor).toBe(PALETTE.trail);
+    expect(pForger!.forgePhase).toBe('prowl');
+
+    const pHauler = projected.find((p) => p.id === hauler.id);
+    expect(pHauler).toBeDefined();
+    expect(pHauler!.misled).toBe(true);
+  });
+
+  it('follows a forger from prowl to stalk to laying through a real Lure run', () => {
+    const idx = LEVELS.findIndex((l) => l.id === 'lure');
+    const sim = createSim(LEVELS[idx], withDefaults(LEVELS[idx]), levelSeed(idx));
+    const mirror = new AgentMirror3D();
+    const last = new Map<number, string>();
+    const changes = new Set<string>();
+    for (let t = 0; t < 900; t++) {
+      step(sim);
+      const snap = mirror.update(sim, PALETTE, { dtMs: 1000 / TPS, speed: 1, running: true, viewFleet: null });
+      const drawn = new Set<number>();
+      for (const p of snap.agents.slice(0, snap.count)) {
+        if (p.role !== 'forger') {
+          expect(p.forgePhase).toBeNull();
+          continue;
+        }
+        drawn.add(p.id);
+        const a = sim.agents.find((x) => x.id === p.id)!;
+        expect(p.forgePhase).toBe(a.state === 'recruit' ? 'lay' : a.state === 'seek' ? 'stalk' : 'prowl');
+        expect(p.trailLeft > 0).toBe(p.forgePhase === 'lay' && a.forge!.left > 0);
+        expect(p.trailLeft).toBeLessThanOrEqual(1);
+        if (p.forgePhase !== 'stalk') expect(p.aim).toBe(0);
+        if (p.fork.shown) expect(sim.shown[a.forge!.fork]).toBe(1);
+        const before = last.get(p.id);
+        if (before && before !== p.forgePhase) {
+          changes.add(`${before}>${p.forgePhase}`);
+          expect(p.phaseAge).toBeLessThan(1.01 / TPS);
+        }
+        last.set(p.id, p.forgePhase!);
+      }
+      for (const id of last.keys()) if (!drawn.has(id)) last.delete(id);
+    }
+    expect([...changes]).toEqual(expect.arrayContaining(['prowl>stalk', 'stalk>lay', 'lay>prowl']));
+  });
+
+  it('projects Hidden in Plain Sight hauler coats, hidden state, and blown cover', () => {
+    const idx = LEVELS.findIndex((l) => l.id === 'hidden-in-plain-sight');
+    expect(idx).toBeGreaterThanOrEqual(0);
+    const sim = createSim(LEVELS[idx], withDefaults(LEVELS[idx]), levelSeed(idx));
+    expect(sim.shade).not.toBeNull();
+
+    const hauler = sim.agents.find((a) => a.fleet === 0 && a.role === 'hauler')!;
+    expect(hauler.coat).not.toBeNull();
+    const cellIdx = sim.grid.idx(hauler.x, hauler.y);
+    // Match the ground shade -> hidden (when no guard is hunting its coat in sight).
+    sim.shade![cellIdx] = hauler.coat!;
+    const mirror = new AgentMirror3D();
+    const snapHidden = mirror.update(sim, PALETTE, { dtMs: 16, speed: 1, running: true, viewFleet: null });
+    const pHidden = snapHidden.agents.slice(0, snapHidden.count).find((p) => p.id === hauler.id)!;
+    expect(pHidden.coat).toBe(hauler.coat);
+    expect(pHidden.hidden).toBe(true);
+    expect(pHidden.coverBlown).toBe(false);
+
+    // Put a rival guard hunting this hauler's coat within sight -> coverBlown overrides hidden.
+    const guard = sim.agents.find((a) => a.role === 'guard' && sim.fleets[a.fleet].opponent)!;
+    guard.x = hauler.x;
+    guard.y = hauler.y;
+    guard.image = { coat: hauler.coat!, until: sim.tick + 100 };
+    const snapBlown = mirror.update(sim, PALETTE, { dtMs: 16, speed: 1, running: true, viewFleet: null });
+    const pBlown = snapBlown.agents.slice(0, snapBlown.count).find((p) => p.id === hauler.id)!;
+    expect(pBlown.coverBlown).toBe(true);
+    expect(pBlown.hidden).toBe(false);
+  });
+  it('draws Rival guards\' sight lines and search images from the poses on screen, and none for unseen guards', () => {
+    const idx = LEVELS.findIndex((l) => l.id === 'hidden-in-plain-sight');
+    const sim = createSim(LEVELS[idx], withDefaults(LEVELS[idx]), levelSeed(idx));
+    const guard = sim.agents.find((a) => a.role === 'guard' && sim.fleets[a.fleet].opponent)!;
+    const hauler = sim.agents.find((a) => a.fleet === 0 && a.role === 'hauler')!;
+    const frame = { dtMs: 0, speed: 1, running: true, viewFleet: null } as const;
+    const mirror = new AgentMirror3D();
+    mirror.update(sim, PALETTE, frame);
+
+    // Both walk a cell east, and are drawn half way there.
+    for (const a of [guard, hauler]) a.x += 1;
+    sim.tick += 1;
+    sim.shown[sim.grid.idx(guard.x, guard.y)] = 1;
+    guard.mind.intruders.set(hauler.id, { x: hauler.x, y: hauler.y, t: sim.tick, hop: 0, carrying: false });
+    guard.image = { coat: 1, until: sim.tick + sim.level.camo!.image * TPS * 0.5 };
+    const snap = mirror.update(sim, PALETTE, { ...frame, dtMs: 1000 / TPS / 2 });
+    const drawn = (id: number) => snap.agents.slice(0, snap.count).find((p) => p.id === id)!;
+    const [g, h] = [drawn(guard.id), drawn(hauler.id)];
+    expect(g.wx).toBeCloseTo(guard.x - sim.grid.w / 2, 5);
+    expect(snap.sightLineCount).toBe(1);
+    [g.wx, g.wz, h.wx, h.wz].forEach((v, k) => expect(snap.sightLines[k]).toBeCloseTo(v, 4));
+    expect(g.huntedCoat).toBe(1);
+    expect(g.huntLeft).toBeCloseTo(0.5, 5);
+
+    // News of a hauler from another guard is not something this one sees.
+    guard.mind.intruders.get(hauler.id)!.hop = 1;
+    expect(mirror.update(sim, PALETTE, frame).sightLineCount).toBe(0);
+
+    guard.mind.intruders.get(hauler.id)!.hop = 0;
+    sim.shown[sim.grid.idx(guard.x, guard.y)] = 0;
+    const unseen = mirror.update(sim, PALETTE, frame);
+    expect(unseen.sightLineCount).toBe(0);
+    expect(unseen.agents.slice(0, unseen.count).some((p) => p.id === guard.id)).toBe(false);
+  });
 });
 
 describe('FrameThrottle3D speed-tier redraw throttling', () => {
@@ -426,63 +550,5 @@ describe('FrameThrottle3D speed-tier redraw throttling', () => {
     expect(
       throttle.shouldDraw({ nowMs: 1016, speed: 64, running: false, sim, viewFleet: null, selectedId: null, cameraDirty: false }),
     ).toBe(true);
-  });
-
-  it('projects Lure forgers with victim trail rigColor and misled player haulers', () => {
-    const idx = LEVELS.findIndex((l) => l.id === 'lure');
-    expect(idx).toBeGreaterThanOrEqual(0);
-    const sim = createSim(LEVELS[idx], withDefaults(LEVELS[idx]), levelSeed(idx));
-    const forger = sim.agents.find((a) => a.role === 'forger');
-    expect(forger).toBeDefined();
-    // Reveal the forger's cell so it is visible in the player's view.
-    sim.shown[sim.grid.idx(forger!.x, forger!.y)] = 1;
-    forger!.forge = { victim: 0, left: 4, fork: 0 };
-
-    const hauler = sim.agents.find((a) => a.fleet === 0 && a.role === 'hauler')!;
-    hauler.fooled = true;
-    hauler.state = 'seek';
-
-    const mirror = new AgentMirror3D();
-    const snap = mirror.update(sim, PALETTE, { dtMs: 16, speed: 1, running: true, viewFleet: null });
-    const projected = snap.agents.slice(0, snap.count);
-
-    const pForger = projected.find((p) => p.id === forger!.id);
-    expect(pForger).toBeDefined();
-    expect(pForger!.color).toBe(PALETTE.danger);
-    expect(pForger!.rigColor).toBe(PALETTE.trail);
-    expect(pForger!.forging).toBe(true);
-
-    const pHauler = projected.find((p) => p.id === hauler.id);
-    expect(pHauler).toBeDefined();
-    expect(pHauler!.misled).toBe(true);
-  });
-
-  it('projects Hidden in Plain Sight hauler coats, hidden state, and blown cover', () => {
-    const idx = LEVELS.findIndex((l) => l.id === 'hidden-in-plain-sight');
-    expect(idx).toBeGreaterThanOrEqual(0);
-    const sim = createSim(LEVELS[idx], withDefaults(LEVELS[idx]), levelSeed(idx));
-    expect(sim.shade).not.toBeNull();
-
-    const hauler = sim.agents.find((a) => a.fleet === 0 && a.role === 'hauler')!;
-    expect(hauler.coat).not.toBeNull();
-    const cellIdx = sim.grid.idx(hauler.x, hauler.y);
-    // Match the ground shade -> hidden (when no guard is hunting its coat in sight).
-    sim.shade![cellIdx] = hauler.coat!;
-    const mirror = new AgentMirror3D();
-    const snapHidden = mirror.update(sim, PALETTE, { dtMs: 16, speed: 1, running: true, viewFleet: null });
-    const pHidden = snapHidden.agents.slice(0, snapHidden.count).find((p) => p.id === hauler.id)!;
-    expect(pHidden.coat).toBe(hauler.coat);
-    expect(pHidden.hidden).toBe(true);
-    expect(pHidden.coverBlown).toBe(false);
-
-    // Put a rival guard hunting this hauler's coat within sight -> coverBlown overrides hidden.
-    const guard = sim.agents.find((a) => a.role === 'guard' && sim.fleets[a.fleet].opponent)!;
-    guard.x = hauler.x;
-    guard.y = hauler.y;
-    guard.image = { coat: hauler.coat!, until: sim.tick + 100 };
-    const snapBlown = mirror.update(sim, PALETTE, { dtMs: 16, speed: 1, running: true, viewFleet: null });
-    const pBlown = snapBlown.agents.slice(0, snapBlown.count).find((p) => p.id === hauler.id)!;
-    expect(pBlown.coverBlown).toBe(true);
-    expect(pBlown.hidden).toBe(false);
   });
 });

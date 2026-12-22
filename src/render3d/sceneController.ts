@@ -31,15 +31,16 @@ export interface TerrainPalette {
   fog: string;
   rock: string;
   rubble: string;
-  sand?: string;
-  shade?: string;
+  /** Camouflage: the two shades of open ground. */
+  sand: string;
+  shade: string;
 }
 
 /** Packed 3D instance positions/scales for terrain geometry. */
 export interface TerrainSnapshot {
   changed: boolean;
-  /** True when the map has two-tone camouflage ground (`Sim.shade`). */
-  hasShade: boolean;
+  /** Camouflage missions: one sRGB pixel per cell, in grid order, for the two shades of ground; null elsewhere. */
+  groundRgba: Uint8Array | null;
   /** Packed [x, z, ...] pairs for unseen fog tiles. */
   fogCoords: Float32Array;
   fogCount: number;
@@ -79,22 +80,20 @@ export function worldToCell(wx: number, wz: number, grid: GridSize): { x: number
   return { x: wx + grid.w / 2, y: wz + grid.h / 2 };
 }
 
-/**
- * Fill a `grid.size * 4` RGBA buffer for the Camouflage two-tone ground `DataTexture` (`flipY = true`).
- * Unseen cells stay neutral `fogRgb` so fogged terrain never leaks shade even before fog tiles cover it.
- */
-export function fillShadeRgba(
-  s: Sim,
-  seen: Uint8Array,
-  sandRgb: readonly [number, number, number],
-  shadeRgb: readonly [number, number, number],
-  fogRgb: readonly [number, number, number],
-  out: Uint8Array,
-): void {
-  const shade = s.shade;
-  const size = s.grid.size;
-  for (let i = 0; i < size; i++) {
-    const c = !seen[i] ? fogRgb : shade && shade[i] ? shadeRgb : sandRgb;
+/** A `#rrggbb` palette token as sRGB bytes, or mid grey for anything else, as 2D's terrain layer reads it. */
+function hexToRgb(hex: string): [number, number, number] {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex);
+  const n = m ? parseInt(m[1], 16) : 0x808080;
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+/** Paint the two shades of ground, one pixel per cell. Unseen cells get the fog color, so no shade leaks. */
+function fillGroundRgba(shade: Uint8Array, seen: Uint8Array, palette: TerrainPalette, out: Uint8Array): void {
+  const sand = hexToRgb(palette.sand);
+  const dark = hexToRgb(palette.shade);
+  const fog = hexToRgb(palette.fog);
+  for (let i = 0; i < shade.length; i++) {
+    const c = !seen[i] ? fog : shade[i] ? dark : sand;
     const o = i * 4;
     out[o] = c[0];
     out[o + 1] = c[1];
@@ -117,6 +116,7 @@ export class TerrainCache3D {
   private rubbleData = new Float32Array(0);
   private rockVariants = new Float32Array(0);
   private rubbleVariants = new Float32Array(0);
+  private groundRgba: Uint8Array | null = null;
   private fogCount = 0;
   private rockCount = 0;
   private rubbleCount = 0;
@@ -135,13 +135,12 @@ export class TerrainCache3D {
     const vf = viewFleet != null && viewFleet >= 0 && viewFleet < s.fleets.length ? viewFleet : null;
     const seen = vf == null ? s.shown : s.fleets[vf].seen;
     const seenKey = vf == null ? `all:${s.shownCount}` : `${vf}:${s.fleets[vf].seenCount}`;
-    const hasShade = Boolean(s.shade);
-    const key = `${seenKey}:${s.terrainV}:${hasShade ? 1 : 0}:${palette.fog}:${palette.rock}:${palette.ground}:${palette.rubble}:${palette.sand ?? ''}:${palette.shade ?? ''}`;
+    const key = `${seenKey}:${s.terrainV}:${palette.fog}:${palette.rock}:${palette.ground}:${palette.rubble}:${palette.sand}:${palette.shade}`;
 
     if (s === this.sim && key === this.key) {
       return {
         changed: false,
-        hasShade,
+        groundRgba: this.groundRgba,
         fogCoords: this.fogCoords,
         fogCount: this.fogCount,
         rockCoords: this.rockCoords,
@@ -165,6 +164,12 @@ export class TerrainCache3D {
       this.rubbleData = new Float32Array(size * 3);
       this.rockVariants = new Float32Array(size * 3);
       this.rubbleVariants = new Float32Array(size * 2);
+    }
+
+    if (!s.shade) this.groundRgba = null;
+    else {
+      if (this.groundRgba?.length !== size * 4) this.groundRgba = new Uint8Array(size * 4);
+      fillGroundRgba(s.shade, seen, palette, this.groundRgba);
     }
 
     const halfW = w / 2;
@@ -213,7 +218,7 @@ export class TerrainCache3D {
 
     return {
       changed: true,
-      hasShade,
+      groundRgba: this.groundRgba,
       fogCoords: this.fogCoords,
       fogCount: this.fogCount,
       rockCoords: this.rockCoords,

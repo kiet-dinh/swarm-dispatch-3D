@@ -1,10 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { LEVELS, createSim, levelSeed, step, withDefaults } from '../sim';
+import { LEVELS, createSim, levelSeed, misled, step, withDefaults } from '../sim';
 import type { Sim } from '../sim';
 import type { Speed } from '../game/frame';
 import { AgentMirror3D } from './agentMirror';
 import type { AgentFrameSnapshot, AgentPalette, ProjectedAgent } from './agentMirror';
-import { CosmeticPhysics3D, DUST_MOTE, ORE_SPARK, ParticleRing, ROCK_CHUNK, WIND_STREAK, stepParticles, stepSpring } from './cosmeticPhysics';
+import {
+  CosmeticPhysics3D, DEAD_END_WISPS, DUST_MOTE, FORK_WISPS, ORE_SPARK, ParticleRing, ROCK_CHUNK, SCENT_WISP, WIND_STREAK,
+  stepParticles, stepSpring,
+} from './cosmeticPhysics';
+import type { CosmeticPhysicsFrame } from './cosmeticPhysics';
 
 const PALETTE: AgentPalette = {
   scout: '#4cc9f0',
@@ -20,8 +24,6 @@ const PALETTE: AgentPalette = {
   lead: '#90be6d',
   fleetB: '#b5179e',
   types: ['#4895ef', '#4cc9f0', '#f4a261', '#f77f00'],
-  coatPale: '#ede0c8',
-  coatDark: '#3d3733',
 };
 
 function simOf(id: string): Sim {
@@ -34,17 +36,19 @@ function projected(patch: Partial<ProjectedAgent> = {}): AgentFrameSnapshot {
   return {
     agents: [{
       id: 1, role: 'scout', fleet: 0, opponent: false, wx: 0, wz: 0, yaw: 0, radiusScale: 0.34, color: '#fff',
-      rigColor: null, carryingOre: false, carryingRubble: false, plantedBeacon: false, forging: false, misled: false,
-      coat: null, hidden: false, coverBlown: false, fleetRing: false, blockedRing: false,
+      rigColor: null, carryingOre: false, carryingRubble: false, plantedBeacon: false, forgePhase: null, phaseAge: Infinity, aim: 0, trailLeft: 0, fork: { wx: 0, wz: 0, shown: false }, misled: false, deadEndAge: Infinity, doubting: false,
+      coat: null, hidden: false, coverBlown: false, huntedCoat: null, huntLeft: 0, fleetRing: false, blockedRing: false,
       state: 'explore', blocked: 0, hurt: 0, worker: false, ...patch,
     }],
     count: 1,
+    sightLines: new Float32Array(0),
+    sightLineCount: 0,
     ambientTime: 0,
     mirrorSize: 1,
   };
 }
 
-const NOBODY: AgentFrameSnapshot = { agents: [], count: 0, ambientTime: 0, mirrorSize: 0 };
+const NOBODY: AgentFrameSnapshot = { agents: [], count: 0, sightLines: new Float32Array(0), sightLineCount: 0, ambientTime: 0, mirrorSize: 0 };
 const FRAME = { dtMs: 16, speed: 1 as Speed, running: true, viewFleet: null };
 
 describe('ParticleRing', () => {
@@ -487,5 +491,110 @@ describe('CosmeticPhysics3D is read-only', () => {
     for (const key of ['rock', 'rubble', 'handled', 'wear', 'shown'] as const) expect(watched[key]).toEqual(alone[key]);
     expect(watched.deposits.map((d) => [d.x, d.y, d.amt])).toEqual(alone.deposits.map((d) => [d.x, d.y, d.amt]));
     expect(watched.terrainV).toBe(alone.terrainV);
+  });
+});
+
+describe('CosmeticPhysics3D forged scent', () => {
+  const wispsOf = ({ motes }: CosmeticPhysicsFrame) => {
+    return Array.from({ length: motes.capacity }, (_, i) => i).filter((i) => motes.life[i] > 0 && motes.kind[i] === SCENT_WISP);
+  };
+  const STILL = { ...FRAME, dtMs: 0 };
+
+  it('puffs once where a false trail forks off, then with each cell laid, in the fooled fleet\'s colour', () => {
+    const sim = simOf('lure');
+    sim.shown.fill(1);
+    const forger = sim.agents.find((a) => a.role === 'forger')!;
+    const physics = new CosmeticPhysics3D();
+    const frame = physics.update(sim, NOBODY, STILL);
+
+    const fork = sim.grid.idx(40, 20);
+    forger.state = 'recruit';
+    forger.forge = { victim: 0, left: 50, fork };
+    sim.tick++;
+    physics.update(sim, NOBODY, STILL);
+    const burst = wispsOf(frame);
+    expect(burst).toHaveLength(FORK_WISPS);
+    for (const i of burst) {
+      expect(Math.hypot(frame.motes.x[i] - (40.5 - sim.grid.w / 2), frame.motes.z[i] - (20.5 - sim.grid.h / 2))).toBeLessThan(1);
+      expect(frame.motes.fleet[i]).toBe(0);
+    }
+
+    // Standing still lays nothing; a step does.
+    sim.tick++;
+    physics.update(sim, NOBODY, STILL);
+    expect(wispsOf(frame)).toHaveLength(FORK_WISPS);
+    forger.x += forger.x > 10 ? -1 : 1;
+    sim.tick++;
+    physics.update(sim, NOBODY, STILL);
+    const laid = wispsOf(frame).length - FORK_WISPS;
+    expect(laid).toBeGreaterThan(0);
+    expect(laid).toBeLessThan(FORK_WISPS);
+  });
+
+  it('shows none of it on unseen ground, on Pause or at 64x', () => {
+    for (const { shown, frame } of [
+      { shown: 0, frame: FRAME },
+      { shown: 1, frame: { ...FRAME, speed: 64 as Speed } },
+      { shown: 1, frame: { ...FRAME, running: false } },
+    ]) {
+      const sim = simOf('lure');
+      sim.shown.fill(shown);
+      const forger = sim.agents.find((a) => a.role === 'forger')!;
+      const physics = new CosmeticPhysics3D();
+      physics.update(sim, NOBODY, frame);
+      forger.state = 'recruit';
+      forger.forge = { victim: 0, left: 50, fork: sim.grid.idx(40, 20) };
+      sim.tick++;
+      expect(wispsOf(physics.update(sim, NOBODY, frame))).toHaveLength(0);
+    }
+  });
+
+  it('scatters the scent round a hauler once as its forged trail ends, and not for a real one', () => {
+    for (const fooled of [true, false]) {
+      const sim = simOf('lure');
+      sim.shown.fill(1);
+      const hauler = sim.agents.find((a) => a.fleet === 0 && a.role === 'hauler')!;
+      Object.assign(hauler, { onTrail: true, fooled, target: null, carry: 0 });
+      const physics = new CosmeticPhysics3D();
+      const frame = physics.update(sim, NOBODY, STILL);
+      hauler.onTrail = false;
+      for (let k = 0; k < 3; k++) {
+        sim.tick++;
+        physics.update(sim, NOBODY, STILL);
+        expect(wispsOf(frame)).toHaveLength(fooled ? DEAD_END_WISPS : 0);
+      }
+    }
+  });
+
+  it('draws every dead end and doubting hauler of a real run, leaving the Sim as it was', () => {
+    for (const doubt of [0, 20]) {
+      const idx = LEVELS.findIndex((l) => l.id === 'lure');
+      const config = { ...withDefaults(LEVELS[idx]), doubt };
+      const [sim, control] = [0, 1].map(() => createSim(LEVELS[idx], config, levelSeed(idx)));
+      const physics = new CosmeticPhysics3D();
+      const mirror = new AgentMirror3D();
+      const following = new Map<number, boolean>();
+      let [ends, looks, doubters] = [0, 0, 0];
+      for (let t = 0; t < 1200; t++) {
+        step(sim);
+        step(control);
+        for (const a of sim.agents) {
+          if (following.get(a.id) && !a.onTrail && misled(a) && a.fleet === 0) ends++;
+          following.set(a.id, a.onTrail);
+        }
+        const snap = mirror.update(sim, PALETTE, { ...FRAME, dtMs: 100 });
+        physics.update(sim, snap, { ...FRAME, dtMs: 100 });
+        for (const p of snap.agents.slice(0, snap.count)) {
+          if (p.fleet === 0 && p.deadEndAge < 0.101) looks++;
+          if (p.doubting) doubters++;
+        }
+      }
+      expect(ends).toBeGreaterThan(0);
+      expect(looks).toBe(ends);
+      if (doubt) expect(doubters).toBeGreaterThan(0);
+      else expect(doubters).toBe(0);
+      const state = (s: Sim) => s.agents.map((a) => [a.x, a.y, a.state, a.fooled, a.onTrail, a.doubtUntil]);
+      expect(state(sim)).toEqual(state(control));
+    }
   });
 });

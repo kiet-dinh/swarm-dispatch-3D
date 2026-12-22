@@ -1,4 +1,4 @@
-import { DIRS, TPS, coverBlown, hidden, misled } from '../sim';
+import { DIRS, TPS, coverBlown, hidden, huntedCoat, misled } from '../sim';
 import type { Agent, AgentState, Role, Sim } from '../sim';
 import type { Speed } from '../game/frame';
 
@@ -6,6 +6,19 @@ export const MAX_DRAW_MS = 100;
 const TAU = Math.PI * 2;
 export const DEFAULT_HAULER_RADIUS = 0.34;
 const BLOCKED_THRESHOLD = 8;
+/** A guard's sighting this many ticks old still counts as this moment, as in 2D. */
+const SIGHT_TICKS = 2;
+
+/** What a forger is about (Lure): looking for a trail, closing on one it smelled, or laying a false branch. */
+export type ForgePhase = 'prowl' | 'stalk' | 'lay';
+
+function forgePhase(a: Agent): ForgePhase | null {
+  if (a.role !== 'forger') return null;
+  return a.state === 'recruit' ? 'lay' : a.state === 'seek' ? 'stalk' : 'prowl';
+}
+
+/** A hauler that was following a trail has just come to the end of a forged one (Lure). */
+export const forgedTrailEnded = (a: Agent, wasOnTrail: boolean) => wasOnTrail && !a.onTrail && misled(a);
 
 /** Palette tokens required to color 3D Agents, payloads, and ground status rings. */
 export interface AgentPalette {
@@ -22,8 +35,6 @@ export interface AgentPalette {
   lead: string;
   fleetB: string;
   types: string[];
-  coatPale: string;
-  coatDark: string;
 }
 
 export interface AgentMirrorUpdateOptions {
@@ -55,14 +66,31 @@ export interface ProjectedAgent {
   carryingOre: boolean;
   carryingRubble: boolean;
   plantedBeacon: boolean;
-  forging: boolean;
+  /** Lure: what a forger is about, or null for every other role. */
+  forgePhase: ForgePhase | null;
+  /** Seconds a forger has been about it, or a hauler has been misled. Infinity when it began unseen by the mirror. */
+  phaseAge: number;
+  /** Turn from a stalking forger's heading to the trail cell it has picked, in radians. */
+  aim: number;
+  /** Share of a false trail still to lay, 0..1. */
+  trailLeft: number;
+  /** World position of the fork a false trail branches from, while the forger lays it and the fork is on seen ground. */
+  fork: { wx: number; wz: number; shown: boolean };
   misled: boolean;
+  /** Seconds since this hauler came to the end of a forged trail, or Infinity. */
+  deadEndAge: number;
+  /** This hauler trusts no trail for now, after one led it to nothing (`Config.doubt`). */
+  doubting: boolean;
   /** Camouflage: a hauler's coat (1 dark, 0 pale) or null when uncoated. */
   coat: 0 | 1 | null;
   /** Camouflage: true while a coated hauler matches the ground and no guard hunting its coat sees it. */
   hidden: boolean;
   /** Camouflage: true while a guard hunting this hauler's coat has it in sight. */
   coverBlown: boolean;
+  /** Camouflage: the coat a Rival guard holds a search image of, or null. */
+  huntedCoat: 0 | 1 | null;
+  /** Share of that search image's time left, 0..1. */
+  huntLeft: number;
   fleetRing: boolean;
   blockedRing: boolean;
   state: AgentState;
@@ -75,6 +103,12 @@ export interface AgentFrameSnapshot {
   /** Reusable pool of visible projected agents (valid indices: 0 .. count - 1). */
   agents: readonly ProjectedAgent[];
   count: number;
+  /**
+   * Camouflage: packed [guard x, z, hauler x, z, ...] from each Rival guard in view to each player hauler it saw this
+   * moment, between the poses drawn, so the lines glide with both ends.
+   */
+  sightLines: Float32Array;
+  sightLineCount: number;
   /** Ambient animation clock in seconds (rotates planted Beacon halos; freezes when paused). */
   ambientTime: number;
   /** Number of live agent entries currently stored in the Read-Only Mirror. */
@@ -89,6 +123,11 @@ interface MirrorEntry {
   prevYaw: number;
   currYaw: number;
   seenTick: number;
+  /** Lure: what the Agent was about at the last tick, and when on the ambient clock that, and its last dead end, began. */
+  phase: ForgePhase | 'misled' | null;
+  phaseAt: number;
+  onTrail: boolean;
+  deadEndAt: number;
 }
 
 /** Returns true for fast speeds (64x, Max) that snap Agent poses and throttle redraws. */
@@ -146,6 +185,9 @@ export class AgentMirror3D {
   private ambientTime = 0;
   private entries = new Map<number, MirrorEntry>();
   private pool: ProjectedAgent[] = [];
+  private sightLines = new Float32Array(0);
+  /** Pool index of each Agent projected this frame, on camouflage missions. */
+  private slots = new Map<number, number>();
 
   reset(): void {
     this.sim = null;
@@ -153,6 +195,33 @@ export class AgentMirror3D {
     this.tickElapsedMs = 0;
     this.ambientTime = 0;
     this.entries.clear();
+  }
+
+  /** Rival guards' sight lines, once every Agent has its pose. Returns how many. */
+  private projectSightLines(s: Sim, count: number): number {
+    if (!s.level.camo) return 0;
+    this.slots.clear();
+    for (let i = 0; i < count; i++) this.slots.set(this.pool[i].id, i);
+    let o = 0;
+    for (let i = 0; i < count; i++) {
+      const guard = this.pool[i];
+      if (guard.role !== 'guard' || !guard.opponent) continue;
+      for (const [id, rep] of s.byId.get(guard.id)?.mind.intruders ?? []) {
+        if (rep.hop || s.tick - rep.t > SIGHT_TICKS || s.byId.get(id)?.fleet !== 0) continue;
+        const at = this.slots.get(id);
+        if (o + 4 > this.sightLines.length) {
+          const next = new Float32Array(Math.max(64, this.sightLines.length * 2));
+          next.set(this.sightLines);
+          this.sightLines = next;
+        }
+        this.sightLines[o++] = guard.wx;
+        this.sightLines[o++] = guard.wz;
+        // A hauler this view does not draw is marked where the guard reported it.
+        this.sightLines[o++] = at === undefined ? rep.x + 0.5 - s.grid.w / 2 : this.pool[at].wx;
+        this.sightLines[o++] = at === undefined ? rep.y + 0.5 - s.grid.h / 2 : this.pool[at].wz;
+      }
+    }
+    return o / 4;
   }
 
   private syncTick(s: Sim, resetAll: boolean, snapPrevToCurr: boolean): void {
@@ -185,6 +254,13 @@ export class AgentMirror3D {
         existing.currY = a.y;
         existing.currYaw = yaw;
         existing.seenTick = tick;
+        const phase = forgePhase(a) ?? (misled(a) ? 'misled' : null);
+        if (phase !== existing.phase) {
+          existing.phase = phase;
+          existing.phaseAt = snapPrevToCurr ? -Infinity : this.ambientTime;
+        }
+        if (!snapPrevToCurr && forgedTrailEnded(a, existing.onTrail)) existing.deadEndAt = this.ambientTime;
+        existing.onTrail = a.onTrail;
       } else {
         this.entries.set(a.id, {
           prevX: a.x,
@@ -194,6 +270,10 @@ export class AgentMirror3D {
           prevYaw: yaw,
           currYaw: yaw,
           seenTick: tick,
+          phase: forgePhase(a) ?? (misled(a) ? 'misled' : null),
+          phaseAt: -Infinity,
+          onTrail: a.onTrail,
+          deadEndAt: -Infinity,
         });
       }
     }
@@ -276,11 +356,19 @@ export class AgentMirror3D {
           carryingOre: false,
           carryingRubble: false,
           plantedBeacon: false,
-          forging: false,
+          forgePhase: null,
+          phaseAge: Infinity,
+          aim: 0,
+          trailLeft: 0,
+          fork: { wx: 0, wz: 0, shown: false },
           misled: false,
+          deadEndAge: Infinity,
+          doubting: false,
           coat: null,
           hidden: false,
           coverBlown: false,
+          huntedCoat: null,
+          huntLeft: 0,
           fleetRing: false,
           blockedRing: false,
           state: 'seek',
@@ -304,12 +392,31 @@ export class AgentMirror3D {
       slot.carryingOre = a.carry > 0;
       slot.carryingRubble = a.load > 0;
       slot.plantedBeacon = a.role === 'beacon' && a.state === 'planted';
-      slot.forging = a.role === 'forger' && Boolean(a.forge && a.forge.left > 0);
+      const phase = forgePhase(a);
+      slot.forgePhase = phase;
+      slot.phaseAge = entry ? this.ambientTime - entry.phaseAt : Infinity;
+      slot.aim = phase === 'stalk' && a.goal >= 0
+        ? wrapAngle(Math.atan2(a.y - Math.floor(a.goal / w), (a.goal % w) - a.x) - yaw)
+        : 0;
+      slot.trailLeft = phase === 'lay' && a.forge && s.level.lure ? Math.min(1, a.forge.left / s.level.lure.length[1]) : 0;
+      const fork = phase === 'lay' && a.forge ? a.forge.fork : -1;
+      slot.fork.shown = fork >= 0 && Boolean(seen[fork]);
+      if (slot.fork.shown) {
+        slot.fork.wx = (fork % w) + 0.5 - halfW;
+        slot.fork.wz = Math.floor(fork / w) + 0.5 - halfH;
+      }
+      slot.deadEndAge = entry ? this.ambientTime - entry.deadEndAt : Infinity;
+      slot.doubting = a.role === 'hauler' && !opponent && !a.carry && !a.target && s.tick < a.doubtUntil;
       slot.misled = !opponent && misled(a);
       slot.coat = !opponent ? a.coat : null;
       const blown = !opponent && a.coat !== null && coverBlown(s, a);
       slot.coverBlown = blown;
       slot.hidden = !opponent && a.coat !== null && !blown && hidden(s, a);
+      const hunted = opponent && s.level.camo && a.role === 'guard' ? huntedCoat(s, a) : null;
+      slot.huntedCoat = hunted;
+      slot.huntLeft = hunted !== null && a.image && s.level.camo
+        ? Math.min(1, (a.image.until - s.tick) / (s.level.camo.image * TPS))
+        : 0;
       slot.fleetRing = !opponent && a.fleet > 0;
       slot.blockedRing = !opponent && a.blocked >= BLOCKED_THRESHOLD;
       slot.state = a.state;
@@ -319,9 +426,12 @@ export class AgentMirror3D {
       count++;
     }
 
+    const sightLineCount = this.projectSightLines(s, count);
     return {
       agents: this.pool,
       count,
+      sightLines: this.sightLines,
+      sightLineCount,
       ambientTime: this.ambientTime,
       mirrorSize: this.entries.size,
     };

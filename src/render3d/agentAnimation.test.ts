@@ -3,7 +3,7 @@ import { LEVELS, createSim, levelSeed, withDefaults } from '../sim';
 import { AgentMirror3D } from './agentMirror';
 import type { AgentFrameSnapshot, AgentPalette, ProjectedAgent } from './agentMirror';
 import type { Speed } from '../game/frame';
-import { AgentAnimation3D } from './agentAnimation';
+import { AgentAnimation3D, hookPitch } from './agentAnimation';
 
 const PALETTE: AgentPalette = {
   scout: '#4cc9f0',
@@ -19,8 +19,6 @@ const PALETTE: AgentPalette = {
   lead: '#90be6d',
   fleetB: '#b5179e',
   types: ['#4895ef', '#4cc9f0', '#f4a261', '#f77f00'],
-  coatPale: '#ede0c8',
-  coatDark: '#3d3733',
 };
 
 function agentFrame(patch: Partial<ProjectedAgent> = {}, ambientTime = 0): AgentFrameSnapshot {
@@ -39,11 +37,19 @@ function agentFrame(patch: Partial<ProjectedAgent> = {}, ambientTime = 0): Agent
       carryingOre: false,
       carryingRubble: false,
       plantedBeacon: false,
-      forging: false,
+      forgePhase: null,
+      phaseAge: Infinity,
+      aim: 0,
+      trailLeft: 0,
+      fork: { wx: 0, wz: 0, shown: false },
       misled: false,
+      deadEndAge: Infinity,
+      doubting: false,
       coat: null,
       hidden: false,
       coverBlown: false,
+      huntedCoat: null,
+      huntLeft: 0,
       fleetRing: false,
       blockedRing: false,
       state: 'explore',
@@ -53,6 +59,8 @@ function agentFrame(patch: Partial<ProjectedAgent> = {}, ambientTime = 0): Agent
       ...patch,
     }],
     count: 1,
+    sightLines: new Float32Array(0),
+    sightLineCount: 0,
     ambientTime,
     mirrorSize: 1,
   };
@@ -84,6 +92,9 @@ describe('AgentAnimation3D', () => {
         rigYaw: 0,
         payloadLift: 0,
         flash: 0,
+        dim: 0,
+        stripe: 0,
+        drained: 0,
       });
     }
     expect(sim.agents.map((agent) => ({ ...agent }))).toEqual(before);
@@ -219,6 +230,7 @@ describe('AgentAnimation3D', () => {
         bodyLift: 0,
         bodyPitch: 0,
         bodyRoll: 0,
+        bodyYaw: 0,
         bodyScaleXZ: 1,
         rigPitch: 0,
         rigRoll: 0,
@@ -228,6 +240,9 @@ describe('AgentAnimation3D', () => {
         payloadLift: 0,
         shieldFlare: 0,
         flash: 0,
+        dim: 0,
+        stripe: 0,
+        drained: 0,
       });
     }
   });
@@ -261,7 +276,7 @@ describe('AgentAnimation3D', () => {
           agentFrame({ id: 10, role: 'beacon', state: 'planted', plantedBeacon: true }).agents[0],
           agentFrame({ id: 20, role: 'hauler', state: 'return', carryingOre: true }).agents[0],
         ],
-        count: 2,
+        count: 2, sightLines: new Float32Array(0), sightLineCount: 0,
         ambientTime: 0,
         mirrorSize: 2,
       },
@@ -278,12 +293,82 @@ describe('AgentAnimation3D', () => {
     const filteredPaused = animator.update(
       {
         agents: [agentFrame({ id: 20, role: 'hauler', state: 'return', carryingOre: true }).agents[0]],
-        count: 1,
+        count: 1, sightLines: new Float32Array(0), sightLineCount: 0,
         ambientTime: 0,
         mirrorSize: 1,
       },
       { speed: 1, running: false },
     );
     expect(filteredPaused.poses[0]).toEqual(haulerFrozenPose);
+  });
+});
+
+describe('Lure on screen', () => {
+  const FRAME = { dtMs: 16, speed: 1 as Speed, running: true, viewFleet: null };
+  /** The pose an agent settles into after a second, sampled over its last half to average out sway. */
+  const settled = (patch: Partial<ProjectedAgent>, speed: Speed = 1) => {
+    const animator = new AgentAnimation3D();
+    const mean = { rigPitch: 0, bodyYaw: 0, dim: 0 };
+    let last = animator.update(agentFrame(patch, 0), { ...FRAME, speed }).poses[0];
+    for (let k = 1; k <= 120; k++) {
+      last = animator.update(agentFrame(patch, k / 60), { ...FRAME, speed }).poses[0];
+      if (k <= 60) continue;
+      mean.rigPitch += last.rigPitch / 60;
+      mean.bodyYaw += last.bodyYaw / 60;
+      mean.dim += last.dim / 60;
+    }
+    return { ...mean, last: { ...last } };
+  };
+  const forger = (forgePhase: ProjectedAgent['forgePhase'], patch: Partial<ProjectedAgent> = {}) =>
+    ({ role: 'forger' as const, opponent: true, forgePhase, phaseAge: 1, ...patch });
+
+  it('gives a forger its own rod and lure for each phase', () => {
+    const [prowl, stalk, lay] = [settled(forger('prowl')), settled(forger('stalk')), settled(forger('lay'))];
+    expect(stalk.rigPitch).toBeLessThan(prowl.rigPitch - 0.2);
+    expect(lay.rigPitch).toBeGreaterThan(prowl.rigPitch + 0.5);
+    expect(prowl.dim).toBeGreaterThan(stalk.dim);
+    expect(stalk.dim).toBeGreaterThan(lay.dim);
+    expect(hookPitch('stalk', 1)).toBeGreaterThan(hookPitch('prowl', 1));
+    expect(hookPitch('lay', 1)).toBe(0);
+    // A phase begins from the last one's angle.
+    expect(hookPitch('lay', 0)).toBe(hookPitch('stalk', Infinity));
+  });
+
+  it('turns a stalking forger to the trail it picked, and runs its tank down as it lays', () => {
+    expect(settled(forger('stalk', { aim: 0.6 })).bodyYaw).toBeCloseTo(0.6, 2);
+    expect(settled(forger('stalk', { aim: -3 })).bodyYaw).toBeCloseTo(-0.9, 2);
+    expect(settled(forger('lay', { trailLeft: 1 })).last.drained).toBe(0);
+    expect(settled(forger('lay', { trailLeft: 0.25 })).last.drained).toBeCloseTo(0.75, 5);
+  });
+
+  it('wipes a stripe across a hauler taken in, then has it look both ways at the dead end', () => {
+    const at = (patch: Partial<ProjectedAgent>) => {
+      const animator = new AgentAnimation3D();
+      const snap = agentFrame({ role: 'hauler', misled: true, ...patch });
+      animator.update(snap, FRAME);
+      return { ...animator.update(snap, FRAME).poses[0] };
+    };
+    expect(at({ phaseAge: 0 }).stripe).toBe(0);
+    expect(at({ phaseAge: 0.17 }).stripe).toBeGreaterThan(0.3);
+    expect(at({ phaseAge: 0.17 }).stripe).toBeLessThan(0.7);
+    expect(at({ phaseAge: 3 }).stripe).toBe(1);
+    expect(at({ phaseAge: 0.3 }).bodyPitch).toBeLessThan(at({ phaseAge: 3 }).bodyPitch - 0.2);
+
+    expect(at({ phaseAge: 3, deadEndAge: 0.3 }).bodyYaw).toBeGreaterThan(0.4);
+    expect(at({ phaseAge: 3, deadEndAge: 0.9 }).bodyYaw).toBeLessThan(-0.3);
+    expect(at({ phaseAge: 3, deadEndAge: 2 }).bodyYaw).toBe(0);
+  });
+
+  it('turns down the visor of a hauler that trusts no trail', () => {
+    expect(settled({ role: 'hauler' }).dim).toBe(0);
+    expect(settled({ role: 'hauler', doubting: true }).dim).toBeGreaterThan(0.8);
+  });
+
+  it('holds still at 64x and Max but keeps every mark', () => {
+    for (const speed of [64, 'max'] as Speed[]) {
+      const lay = settled(forger('lay', { trailLeft: 0.5 }), speed).last;
+      expect(lay).toMatchObject({ rigPitch: 0, bodyYaw: 0, drained: 0.5, dim: 0 });
+      expect(settled({ role: 'hauler', misled: true }, speed).last).toMatchObject({ bodyPitch: 0, stripe: 1 });
+    }
   });
 });

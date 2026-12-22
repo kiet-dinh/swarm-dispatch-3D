@@ -33,8 +33,6 @@ const PALETTE: AgentPalette = {
   lead: '#f4a261',
   fleetB: '#9b7ede',
   types: ['#f1c40f', '#e67e22', '#e74c3c', '#9b59b6'],
-  coatPale: '#ede0c8',
-  coatDark: '#3d3733',
 };
 
 function makeStandardSim() {

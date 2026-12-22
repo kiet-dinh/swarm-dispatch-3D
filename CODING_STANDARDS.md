@@ -38,4 +38,4 @@ These standards govern the optional 3D view (`src/render3d/` and the parts of `M
 ## 5. Intentional Overrides to Generic Smell Baselines
 
 - **Scratch math objects & typed arrays**: Reusing pre-allocated scratch `Matrix4`/`Vector3`/`Color` objects and flat typed arrays (`Uint8Array`, `Float32Array`) in render loops is intentional for GC-free 60 fps performance; do not flag as Primitive Obsession.
-- **Exhaustive role switches**: Switching over the fixed 5-role union (`scout | hauler | digger | beacon | guard`) is preferred over class hierarchies; only flag if the same mapping is needlessly duplicated across multiple files.
+- **Exhaustive role switches**: Switching over the fixed 6-role union (`scout | hauler | digger | beacon | guard | forger`) is preferred over class hierarchies; only flag if the same mapping is needlessly duplicated across multiple files.

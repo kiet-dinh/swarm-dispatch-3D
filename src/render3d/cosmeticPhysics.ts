@@ -1,6 +1,6 @@
 import { DIG } from '../sim';
 import type { Sim } from '../sim';
-import { headingToYaw, isSnappedSpeed, wrapAngle } from './agentMirror';
+import { forgedTrailEnded, headingToYaw, isSnappedSpeed, wrapAngle } from './agentMirror';
 import type { AgentFrameSnapshot, AgentMirrorUpdateOptions, ProjectedAgent } from './agentMirror';
 import { resolveViewVisibility } from './hudAndLabels';
 
@@ -10,7 +10,10 @@ export const ORE_SPARK = 1;
 /** Soft particle kinds. */
 export const DUST_MOTE = 2;
 export const WIND_STREAK = 3;
-export type ParticleKind = typeof ROCK_CHUNK | typeof ORE_SPARK | typeof DUST_MOTE | typeof WIND_STREAK;
+/** Vapour in a fleet's trail colour: forged scent as it is laid, and as a dead end is wiped (Lure). */
+export const SCENT_WISP = 4;
+export type ParticleKind =
+  | typeof ROCK_CHUNK | typeof ORE_SPARK | typeof DUST_MOTE | typeof WIND_STREAK | typeof SCENT_WISP;
 
 /** Downward pull on solid particles, in cells per second squared. */
 const GRAVITY = 12;
@@ -24,6 +27,12 @@ const MINING_SPARKS = 4;
 /** Rubble fragments for each unit a Digger takes, and most for a load it drops. */
 const DIG_FRAGMENTS = 2;
 const DUMP_CHUNKS = 4;
+/** Scent wisps where a false trail forks off, for each cell laid, and where one is found to lead to nothing. */
+export const FORK_WISPS = 12;
+const LAY_WISPS = 2;
+export const DEAD_END_WISPS = 18;
+/** Cells either way of a dead end that its hauler clears of scent. */
+const DEAD_END_REACH = 2.5;
 /** Seconds and cells a mech covers between dust motes. */
 const DUST_WAIT_S = 0.25;
 const DUST_STRIDE = 0.7;
@@ -59,6 +68,8 @@ export class ParticleRing {
   /** Height a solid particle lands on. */
   readonly floor: Float32Array;
   readonly landed: Uint8Array;
+  /** Fleet whose colour a scent wisp has. */
+  readonly fleet: Uint8Array;
   /** Seconds left, and seconds it started with. */
   readonly life: Float32Array;
   readonly maxLife: Float32Array;
@@ -78,6 +89,7 @@ export class ParticleRing {
     this.spin = new Float32Array(capacity);
     this.floor = new Float32Array(capacity);
     this.landed = new Uint8Array(capacity);
+    this.fleet = new Uint8Array(capacity);
     this.life = new Float32Array(capacity);
     this.maxLife = new Float32Array(capacity);
   }
@@ -101,6 +113,7 @@ export class ParticleRing {
     this.angle[i] = this.spin[i] = 0;
     this.floor[i] = 0;
     this.landed[i] = 0;
+    this.fleet[i] = 0;
     this.life[i] = this.maxLife[i] = life;
     return i;
   }
@@ -125,7 +138,7 @@ export function stepParticles(ring: ParticleRing, dt: number, onLand?: (i: numbe
     ring.y[i] += ring.vy[i] * dt;
     ring.z[i] += ring.vz[i] * dt;
     ring.angle[i] += ring.spin[i] * dt;
-    if (kind === DUST_MOTE) {
+    if (kind === DUST_MOTE || kind === SCENT_WISP) {
       const drag = Math.exp(-2.5 * dt);
       ring.vx[i] *= drag;
       ring.vy[i] *= drag;
@@ -183,6 +196,10 @@ interface LoadEntry {
   tick: number;
   carry: number;
   load: number;
+  /** Lure: the cell it was in, whether it was laying a false trail, and whether it was following one. */
+  cell: number;
+  laying: boolean;
+  onTrail: boolean;
 }
 
 /** What Cosmetic Physics remembers of one drawn mech between frames. */
@@ -388,7 +405,10 @@ export class CosmeticPhysics3D {
       const a = s.agents[k];
       const was = this.loads.get(a.id);
       if (!was) {
-        this.loads.set(a.id, { tick, carry: a.carry, load: a.load });
+        this.loads.set(a.id, {
+          tick, carry: a.carry, load: a.load, cell: s.grid.idx(a.x, a.y), laying: a.role === 'forger' && a.state === 'recruit',
+          onTrail: a.onTrail,
+        });
         continue;
       }
       if (seen?.[s.grid.idx(a.x, a.y)]) {
@@ -402,6 +422,24 @@ export class CosmeticPhysics3D {
           this.fragments(wx, wz, gx || gy ? Math.atan2(-gy, gx) : headingToYaw(a.heading), DIG_FRAGMENTS);
         }
       }
+      const cell = s.grid.idx(a.x, a.y);
+      const laying = a.role === 'forger' && a.state === 'recruit';
+      if (laying && a.forge) {
+        const { fork, victim } = a.forge;
+        if (!was.laying && seen?.[fork]) {
+          this.wisps((fork % w) + 0.5 - w / 2, Math.floor(fork / w) + 0.5 - h / 2, 0.3, FORK_WISPS, 1.1, victim);
+        } else if (cell !== was.cell && seen?.[cell]) {
+          // Off the hook it drags behind.
+          const yaw = headingToYaw(a.heading);
+          this.wisps(a.x + 0.5 - w / 2 - Math.cos(yaw) * 0.45, a.y + 0.5 - h / 2 + Math.sin(yaw) * 0.45, 0.1, LAY_WISPS, 0.25, victim);
+        }
+      }
+      if (forgedTrailEnded(a, was.onTrail) && seen?.[cell]) {
+        this.wisps(a.x + 0.5 - w / 2, a.y + 0.5 - h / 2, DEAD_END_REACH, DEAD_END_WISPS, 0.4, a.fleet);
+      }
+      was.cell = cell;
+      was.laying = laying;
+      was.onTrail = a.onTrail;
       if (!a.load && was.load && a.dropped >= 0 && seen?.[a.dropped]) {
         const x = (a.dropped % w) + 0.5 - w / 2;
         const z = Math.floor(a.dropped / w) + 0.5 - h / 2;
@@ -444,6 +482,19 @@ export class CosmeticPhysics3D {
       this.solids.vz[i] = Math.sin(angle) * out;
       this.solids.spin[i] = this.spread(14);
       this.solids.size[i] = 0.045 + 0.03 * this.rand();
+    }
+  }
+
+  /** Scent in `fleet`'s colour, lifting off the ground within `reach` of a point and drifting out at up to `pace`. */
+  private wisps(x: number, z: number, reach: number, count: number, pace: number, fleet: number): void {
+    for (let n = 0; n < count; n++) {
+      const i = this.motes.spawn(SCENT_WISP, x + this.spread(reach), 0.1, z + this.spread(reach), 0.7 + 0.5 * this.rand());
+      const angle = this.rand() * Math.PI * 2;
+      this.motes.vx[i] = Math.cos(angle) * pace;
+      this.motes.vy[i] = 0.7 + 0.7 * this.rand();
+      this.motes.vz[i] = Math.sin(angle) * pace;
+      this.motes.size[i] = 0.16 + 0.12 * this.rand();
+      this.motes.fleet[i] = fleet;
     }
   }
 

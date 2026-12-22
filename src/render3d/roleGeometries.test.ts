@@ -1,9 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import { ROLES } from '../sim';
 import type { Role } from '../sim';
-import { createMechGeometries } from './roleGeometries';
+import { createMechGeometries, createTacticalGeometries } from './roleGeometries';
 
 describe('roleGeometries', () => {
+  it('provides a Tactical 3D shape for every Sim Role, standing on the ground', () => {
+    const library = createTacticalGeometries();
+    expect(Object.keys(library).sort()).toEqual(Object.keys(ROLES).sort());
+    for (const [role, geometry] of Object.entries(library)) {
+      geometry.computeBoundingBox();
+      const { min, max } = geometry.boundingBox!;
+      expect(max.y, `${role} has no height`).toBeGreaterThan(0.2);
+      expect(min.y, `${role} sinks into the ground`).toBeGreaterThan(-0.05);
+      geometry.dispose();
+    }
+  });
+
   it('provides a valid 3D+ mech geometry set for every Sim Role', () => {
     const library = createMechGeometries();
     const roles = Object.keys(ROLES) as Role[];

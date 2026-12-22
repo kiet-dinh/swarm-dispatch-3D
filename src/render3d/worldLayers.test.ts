@@ -21,8 +21,6 @@ const PALETTE: WorldLayersPalette = {
   radio: '#c792ff',
   ore: '#e5803c',
   beacon: '#f78fb3',
-  coatPale: '#ede0c8',
-  coatDark: '#3d3733',
 };
 
 function levelById(id: string) {
@@ -919,32 +917,6 @@ describe('WorldLayers3D — Diorama 3D Beacon arcs and scent shimmer', () => {
     expect(snap.scentCount).toBe(1);
     expect(snap.scentData[3]).toBe(SCENT_COLOR_TRAIL);
     expect(snap.forgedScentCount).toBe(1);
-    expect(snap.forgedScentData[2]).toBeCloseTo(Math.min(1, 0.6 + 1.6 / 4), 5);
-  });
-
-  it('projects Camouflage rival guard sight lines and depleting search-image rings, gated by Visibility', () => {
-    const { level, idx } = levelById('hidden-in-plain-sight');
-    const sim = createSim(level, withDefaults(level), levelSeed(idx));
-    const guard = sim.agents.find((a) => a.role === 'guard' && sim.fleets[a.fleet].opponent)!;
-    const hauler = sim.agents.find((a) => a.fleet === 0 && a.role === 'hauler')!;
-
-    guard.mind.intruders.set(hauler.id, { x: hauler.x, y: hauler.y, t: sim.tick, hop: 0, carrying: false });
-    guard.image = { coat: 1, until: sim.tick + level.camo!.image * TPS * 0.5 };
-
-    // Unseen guard emits neither sight lines nor search-image ring.
-    sim.shown[sim.grid.idx(guard.x, guard.y)] = 0;
-    const layers = new WorldLayers3D();
-    const hiddenSnap = layers.update(sim, PALETTE, { dtMs: 16, speed: 1, running: true, viewFleet: null, cellPx: 12 });
-    expect(hiddenSnap.guardSightLineCount).toBe(0);
-    expect(hiddenSnap.guardSearchImageCount).toBe(0);
-
-    // Reveal the guard -> both sight line and half-full dark-coat search-image ring appear.
-    sim.shown[sim.grid.idx(guard.x, guard.y)] = 1;
-    const shownSnap = layers.update(sim, PALETTE, { dtMs: 16, speed: 1, running: true, viewFleet: null, cellPx: 12 });
-    expect(shownSnap.guardSightLineCount).toBe(1);
-    expect(shownSnap.guardSearchImageCount).toBe(1);
-    expect(shownSnap.guardSearchImages[0].coat).toBe(1);
-    expect(shownSnap.guardSearchImages[0].color).toBe(PALETTE.coatDark);
-    expect(shownSnap.guardSearchImages[0].left).toBeCloseTo(0.5, 5);
+    expect([...snap.forgedScentData.slice(0, 2)]).toEqual([...snap.scentData.slice(0, 2)]);
   });
 });

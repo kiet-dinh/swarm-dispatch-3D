@@ -30,8 +30,12 @@ A monotonic revision counter indicating that terrain, **Rubble**, or **Visibilit
 ## Units & Payloads
 
 **Agent**:
-An autonomous unit belonging to a **Fleet**, occupying a single grid cell with a role (Scout, Hauler, Digger, Beacon, or Guard).
+An autonomous unit belonging to a **Fleet**, occupying a single grid cell with a role (Scout, Hauler, Digger, Beacon, Guard, or Forger).
 _Avoid_: Bot, drone, entity
+
+**Forger**:
+A **Rival Fleet** role that lays a false **Signal**: scent in another **Fleet**'s own trail, branching off to nothing.
+_Avoid_: Stigmergy (a forged trail is still a signal), saboteur
 
 **Ore**:
 The collectible mineral found in deposits and carried by Hauler **Agents** back to base.
